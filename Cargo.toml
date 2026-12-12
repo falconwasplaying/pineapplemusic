@@ -4,6 +4,7 @@ members = [
     "crates/pm-core",
     "crates/pm-ytm",
     "crates/pm-audio",
+    "crates/pm-plugins",
 ]
 
 [workspace.package]

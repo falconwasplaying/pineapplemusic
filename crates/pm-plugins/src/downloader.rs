@@ -1,0 +1,185 @@
+//! Offline track downloader and local cache lookup (Pear Desktop downloader equivalent).
+
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use pm_core::{AudioQuality, Plugin, PluginCategory, PluginMetadata, Track};
+use pm_ytm::{YtmClient, YtmError};
+use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+
+/// Errors raised while downloading or indexing offline tracks.
+#[derive(Debug, Error)]
+pub enum DownloadError {
+    #[error("failed to resolve audio stream: {0}")]
+    Ytm(#[from] YtmError),
+    #[error("network error while downloading track: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("unexpected HTTP status {0}")]
+    HttpStatus(reqwest::StatusCode),
+    #[error("filesystem error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Plugin descriptor so users can toggle offline download support in Settings -> Plugins.
+pub struct DownloaderPlugin;
+
+#[async_trait]
+impl Plugin for DownloaderPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            id: "downloader",
+            name: "Offline Downloader",
+            description: "Saves tracks as local M4A/WebM audio files for offline playback.",
+            category: PluginCategory::Content,
+            default_enabled: true,
+        }
+    }
+}
+
+/// Sanitizes a track filename segment for Windows/macOS/Linux paths.
+pub fn sanitize_filename(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "track".to_owned()
+    } else {
+        trimmed.chars().take(100).collect()
+    }
+}
+
+/// Resolves the output extension from a resolved MIME type.
+pub fn extension_for_mime(mime_type: &str) -> &'static str {
+    if mime_type.contains("webm") {
+        "webm"
+    } else if mime_type.contains("ogg") {
+        "ogg"
+    } else {
+        "m4a"
+    }
+}
+
+/// Computes the canonical output path inside `downloads_dir`.
+pub fn track_download_path(downloads_dir: &Path, track: &Track, ext: &str) -> PathBuf {
+    let artist = sanitize_filename(&track.artists_display());
+    let title = sanitize_filename(&track.title);
+    let id = sanitize_filename(&track.video_id);
+    downloads_dir.join(format!("{artist} - {title} [{id}].{ext}"))
+}
+
+/// Looks up an already-downloaded file for `video_id` in `downloads_dir`.
+pub fn find_downloaded_track(downloads_dir: &Path, video_id: &str) -> Option<PathBuf> {
+    let suffix_tag = format!("[{}].", sanitize_filename(video_id));
+    let entries = std::fs::read_dir(downloads_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.contains(&suffix_tag) && !name.ends_with(".part") {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Lists all locally downloaded audio filenames in `downloads_dir`.
+pub fn list_downloaded_files(downloads_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(downloads_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e, "m4a" | "mp3" | "webm" | "ogg" | "flac" | "wav"))
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Downloads `track` into `downloads_dir` atomically via a `.part` temporary file.
+pub async fn download_track(
+    ytm: &YtmClient,
+    track: &Track,
+    downloads_dir: &Path,
+    quality: AudioQuality,
+) -> Result<PathBuf, DownloadError> {
+    tokio::fs::create_dir_all(downloads_dir).await?;
+    if let Some(existing) = find_downloaded_track(downloads_dir, &track.video_id) {
+        return Ok(existing);
+    }
+
+    let stream = ytm.resolve_audio_stream(&track.video_id, quality).await?;
+    let ext = extension_for_mime(&stream.mime_type);
+    let final_path = track_download_path(downloads_dir, track, ext);
+    let part_path = final_path.with_extension(format!("{ext}.part"));
+
+    let response = ytm.http_client().get(&stream.url).send().await?;
+    if !response.status().is_success() {
+        return Err(DownloadError::HttpStatus(response.status()));
+    }
+
+    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut byte_stream = response.bytes_stream();
+    while let Some(chunk) = byte_stream.next().await {
+        let bytes = chunk?;
+        file.write_all(&bytes).await?;
+    }
+    file.flush().await?;
+    drop(file);
+
+    tokio::fs::rename(&part_path, &final_path).await?;
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use pm_core::ArtistRef;
+
+    use super::*;
+
+    #[test]
+    fn sanitizes_windows_forbidden_filename_chars_and_finds_cached_tracks() {
+        assert_eq!(sanitize_filename("AC/DC: Live?*"), "AC_DC_ Live__");
+
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("pm_dl_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let track = Track {
+            video_id: "vid99".to_owned(),
+            title: "Track: One".to_owned(),
+            artists: vec![ArtistRef {
+                id: None,
+                name: "Artist/A".to_owned(),
+            }],
+            album: None,
+            duration: None,
+            thumbnails: Vec::new(),
+            is_explicit: false,
+        };
+        let path = track_download_path(&dir, &track, "m4a");
+        std::fs::write(&path, b"audio").unwrap();
+
+        assert_eq!(find_downloaded_track(&dir, "vid99").as_ref(), Some(&path));
+        assert_eq!(list_downloaded_files(&dir), vec![path]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
