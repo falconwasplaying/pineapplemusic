@@ -1,0 +1,14 @@
+[package]
+name = "pm-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+futures-util = "0.3"
+pm-core = { path = "../pm-core" }
+reqwest.workspace = true
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp4", "mp3", "flac", "vorbis", "wav"] }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
