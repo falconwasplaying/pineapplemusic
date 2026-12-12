@@ -1,0 +1,15 @@
+//! Core domain models, configuration, and plugin abstractions for `pineapplemusic`.
+
+pub mod config;
+pub mod model;
+pub mod plugin;
+
+pub use config::{AppConfig, AudioConfig, AudioQuality, PluginEntryConfig, ThemeConfig};
+pub use model::{
+    AlbumRef, AlbumSummary, ArtistRef, ArtistSummary, HomeSection, LyricLine, Lyrics,
+    PlaybackSnapshot, PlaybackStatus, PlaylistSummary, QueueState, RepeatMode, SearchResults,
+    Thumbnail, Track,
+};
+pub use plugin::{
+    Plugin, PluginCategory, PluginCommand, PluginContext, PluginEvent, PluginHost, PluginMetadata,
+};
