@@ -5,9 +5,9 @@ pub mod convert;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use innertube_rs::{DeviceAndUserCode, OAuth2ClientID, OAuth2Tokens};
 use innertube_rs::{
-    DeviceAndUserCode, FormatFilter, FormatType, Innertube, MusicSearchFilter, OAuth2ClientID,
-    OAuth2Tokens, QualityPreference, SessionOptions,
+    FormatFilter, FormatType, Innertube, MusicSearchFilter, QualityPreference, SessionOptions,
 };
 use pm_core::{
     AlbumSummary, ArtistSummary, AudioQuality, HomeSection, Lyrics, PlaylistSummary, SearchResults,

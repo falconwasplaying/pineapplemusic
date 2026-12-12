@@ -1,0 +1,1042 @@
+//! Core GPUI application controller coordinating YTM, AudioEngine, PluginHost, and views.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, SharedString, Window,
+    actions, div, prelude::*, px, size,
+};
+use pm_audio::{AudioEngine, AudioEvent};
+use pm_core::{
+    AppConfig, HomeSection, Lyrics, PlaybackSnapshot, PlaybackStatus, PluginCommand, PluginEvent,
+    PluginHost, PluginMetadata, QueueState, SearchResults, Track,
+};
+use pm_plugins::{download_track, find_downloaded_track, list_downloaded_files};
+use pm_ytm::{DeviceAndUserCode, ExploreData, OAuth2ClientID, YtmClient};
+use tokio::sync::mpsc;
+use tracing::{error, info, warn};
+
+use crate::components::{SliderState, TextInput, TextInputEvent};
+use crate::state::{BackendMsg, DetailPage, EQ_PRESETS, NavTab};
+use crate::theme::{ThemePalette, next_theme_preset};
+use crate::views;
+
+actions!(
+    pm_app,
+    [
+        TogglePlayPause,
+        NextTrack,
+        PrevTrack,
+        FocusSearch,
+        ToggleMute,
+        QuitApp,
+    ]
+);
+
+pub fn bind_app_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-f", FocusSearch, Some("PmApp")),
+        KeyBinding::new("cmd-f", FocusSearch, Some("PmApp")),
+        KeyBinding::new("ctrl-right", NextTrack, Some("PmApp")),
+        KeyBinding::new("ctrl-left", PrevTrack, Some("PmApp")),
+        KeyBinding::new("space", TogglePlayPause, Some("PmApp")),
+        KeyBinding::new("ctrl-m", ToggleMute, Some("PmApp")),
+        KeyBinding::new("ctrl-q", QuitApp, Some("PmApp")),
+        KeyBinding::new("cmd-q", QuitApp, Some("PmApp")),
+    ]);
+}
+
+/// Root GPUI view entity for `pineapplemusic`.
+pub struct PineappleApp {
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) config_path: PathBuf,
+    pub(crate) config: AppConfig,
+    pub(crate) palette: ThemePalette,
+    pub(crate) focus_handle: FocusHandle,
+
+    pub(crate) ytm: Option<YtmClient>,
+    pub(crate) ytm_connecting: bool,
+    pub(crate) audio: AudioEngine,
+    pub(crate) plugin_host: Arc<PluginHost>,
+
+    pub(crate) backend_tx: mpsc::UnboundedSender<BackendMsg>,
+
+    pub(crate) nav_tab: NavTab,
+    pub(crate) detail_page: Option<DetailPage>,
+    pub(crate) mini_mode: bool,
+
+    pub(crate) search_input: Entity<TextInput>,
+    pub(crate) cookie_input: Entity<TextInput>,
+    pub(crate) scrobble_token_input: Entity<TextInput>,
+
+    pub(crate) seek_slider: SliderState,
+    pub(crate) volume_slider: SliderState,
+    pub(crate) eq_sliders: [SliderState; 10],
+
+    pub(crate) queue: QueueState,
+    pub(crate) snapshot: PlaybackSnapshot,
+    pub(crate) lyrics: Option<(String, Lyrics)>,
+
+    pub(crate) home_sections: Vec<HomeSection>,
+    pub(crate) explore_data: Option<ExploreData>,
+    pub(crate) search_results: Option<SearchResults>,
+    pub(crate) downloads: Vec<PathBuf>,
+    pub(crate) plugins_state: Vec<(PluginMetadata, bool)>,
+    pub(crate) downloading_ids: HashSet<String>,
+
+    pub(crate) is_loading_feed: bool,
+    pub(crate) is_searching: bool,
+    pub(crate) status_banner: Option<String>,
+    pub(crate) oauth_pending: Option<(OAuth2ClientID, DeviceAndUserCode)>,
+}
+
+impl Focusable for PineappleApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl PineappleApp {
+    pub fn new(
+        runtime: tokio::runtime::Runtime,
+        config_path: PathBuf,
+        config: AppConfig,
+        plugin_host: Arc<PluginHost>,
+        plugin_cmd_rx: mpsc::UnboundedReceiver<PluginCommand>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let palette = ThemePalette::from_config(&config.theme);
+        let (audio, audio_rx) = AudioEngine::spawn(&config.audio);
+        let (backend_tx, backend_rx) = mpsc::unbounded_channel();
+
+        let search_input = cx.new(|cx| TextInput::new("Search songs, albums, artists...", palette, cx));
+        let cookie_input =
+            cx.new(|cx| TextInput::new("Optional YouTube Music Cookie header...", palette, cx));
+        let scrobble_token_input =
+            cx.new(|cx| TextInput::new("ListenBrainz user token...", palette, cx));
+
+        if let Some(token) = config
+            .plugins
+            .get("scrobbler")
+            .and_then(|p| p.settings.get("listenbrainz_token"))
+            .and_then(|v| v.as_str())
+        {
+            scrobble_token_input.update(cx, |input, cx| input.set_text(token.to_owned(), cx));
+        }
+
+        cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| {
+            if let TextInputEvent::Submitted(query) = ev {
+                this.submit_search(query.clone(), cx);
+            }
+        })
+        .detach();
+
+        let downloads = list_downloaded_files(&config.resolved_downloads_dir());
+        let plugins_state = runtime.block_on(plugin_host.snapshot());
+        let mut snapshot = PlaybackSnapshot::default();
+        snapshot.volume = config.audio.volume;
+        snapshot.muted = config.audio.muted;
+
+        let app = Self {
+            runtime,
+            config_path,
+            config,
+            palette,
+            focus_handle: cx.focus_handle(),
+            ytm: None,
+            ytm_connecting: true,
+            audio,
+            plugin_host,
+            backend_tx,
+            nav_tab: NavTab::Home,
+            detail_page: None,
+            mini_mode: false,
+            search_input,
+            cookie_input,
+            scrobble_token_input,
+            seek_slider: SliderState::new(),
+            volume_slider: SliderState::new(),
+            eq_sliders: std::array::from_fn(|_| SliderState::new()),
+            queue: QueueState::new(),
+            snapshot,
+            lyrics: None,
+            home_sections: Vec::new(),
+            explore_data: None,
+            search_results: None,
+            downloads,
+            plugins_state,
+            downloading_ids: HashSet::new(),
+            is_loading_feed: false,
+            is_searching: false,
+            status_banner: Some("Connecting to YouTube Music InnerTube...".to_owned()),
+            oauth_pending: None,
+        };
+
+        app.spawn_event_pump(backend_rx, audio_rx, plugin_cmd_rx, cx);
+        app.connect_ytm(None);
+        app
+    }
+
+    fn spawn_event_pump(
+        &self,
+        mut backend_rx: mpsc::UnboundedReceiver<BackendMsg>,
+        mut audio_rx: mpsc::UnboundedReceiver<AudioEvent>,
+        mut plugin_cmd_rx: mpsc::UnboundedReceiver<PluginCommand>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let mut tick_counter: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                tick_counter = tick_counter.wrapping_add(1);
+
+                let mut msgs = Vec::new();
+                while let Ok(msg) = backend_rx.try_recv() {
+                    msgs.push(msg);
+                }
+                let mut audio_events = Vec::new();
+                while let Ok(ev) = audio_rx.try_recv() {
+                    audio_events.push(ev);
+                }
+                let mut plugin_cmds = Vec::new();
+                while let Ok(cmd) = plugin_cmd_rx.try_recv() {
+                    plugin_cmds.push(cmd);
+                }
+
+                let should_continue = this
+                    .update(cx, |app, cx| {
+                        let mut dirty = false;
+
+                        for msg in msgs {
+                            app.handle_backend_msg(msg, cx);
+                            dirty = true;
+                        }
+                        for ev in audio_events {
+                            app.handle_audio_event(ev, cx);
+                            dirty = true;
+                        }
+                        for cmd in plugin_cmds {
+                            app.handle_plugin_command(cmd, cx);
+                            dirty = true;
+                        }
+
+                        let live_status = app.audio.status();
+                        if live_status == PlaybackStatus::Playing {
+                            app.snapshot.position = app.audio.position();
+                            if let Some(dur) = app.audio.duration() {
+                                app.snapshot.duration = Some(dur);
+                            }
+                            app.snapshot.spectrum = app.audio.spectrum();
+                            dirty = true;
+
+                            // Dispatch PositionTick every ~400 ms to SponsorBlock / Scrobbler plugins.
+                            if tick_counter % 5 == 0 {
+                                app.dispatch_plugin_event(PluginEvent::PositionTick {
+                                    position: app.snapshot.position,
+                                    duration: app.snapshot.duration,
+                                });
+                            }
+                        }
+
+                        if dirty {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+
+                if !should_continue {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn connect_ytm(&self, cookie: Option<String>) {
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = YtmClient::connect(cookie)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::YtmReady(res));
+        });
+    }
+
+    fn dispatch_plugin_event(&self, event: PluginEvent) {
+        let host = self.plugin_host.clone();
+        self.runtime.spawn(async move {
+            host.dispatch(&event).await;
+        });
+    }
+
+    fn handle_backend_msg(&mut self, msg: BackendMsg, cx: &mut Context<Self>) {
+        match msg {
+            BackendMsg::YtmReady(Ok(client)) => {
+                info!("YouTube Music InnerTube session initialized");
+                self.ytm = Some(client);
+                self.ytm_connecting = false;
+                self.status_banner = None;
+                self.dispatch_plugin_event(PluginEvent::AppStarted);
+                self.load_home();
+                self.load_explore();
+            }
+            BackendMsg::YtmReady(Err(err)) => {
+                error!(%err, "failed to connect to InnerTube");
+                self.ytm_connecting = false;
+                self.status_banner = Some(format!("InnerTube offline: {err}"));
+            }
+            BackendMsg::HomeLoaded(Ok(sections)) => {
+                self.is_loading_feed = false;
+                self.home_sections = sections;
+            }
+            BackendMsg::HomeLoaded(Err(err)) => {
+                self.is_loading_feed = false;
+                warn!(%err, "home feed load failed");
+                self.status_banner = Some(format!("Home feed unavailable: {err}"));
+            }
+            BackendMsg::ExploreLoaded(Ok(data)) => {
+                self.explore_data = Some(data);
+            }
+            BackendMsg::ExploreLoaded(Err(err)) => {
+                warn!(%err, "explore feed load failed");
+            }
+            BackendMsg::SearchLoaded(Ok(results)) => {
+                self.is_searching = false;
+                self.search_results = Some(results);
+                self.status_banner = None;
+            }
+            BackendMsg::SearchLoaded(Err(err)) => {
+                self.is_searching = false;
+                self.status_banner = Some(format!("Search failed: {err}"));
+            }
+            BackendMsg::DetailLoaded(Ok(detail)) => {
+                self.is_loading_feed = false;
+                self.detail_page = Some(detail);
+            }
+            BackendMsg::DetailLoaded(Err(err)) => {
+                self.is_loading_feed = false;
+                self.status_banner = Some(format!("Failed to load details: {err}"));
+            }
+            BackendMsg::RadioLoaded(Ok(tracks)) => {
+                let mut added = 0usize;
+                for track in tracks {
+                    if !self
+                        .queue
+                        .tracks()
+                        .iter()
+                        .any(|t| t.video_id == track.video_id)
+                    {
+                        self.queue.enqueue(track);
+                        added += 1;
+                    }
+                }
+                self.status_banner = Some(format!("Added {added} radio tracks to queue"));
+            }
+            BackendMsg::RadioLoaded(Err(err)) => {
+                self.status_banner = Some(format!("Radio lookup failed: {err}"));
+            }
+            BackendMsg::StreamReady {
+                video_id,
+                url,
+                content_length,
+                duration,
+            } => {
+                let is_current = self
+                    .queue
+                    .current_track()
+                    .is_some_and(|t| t.video_id == video_id);
+                if !is_current {
+                    return;
+                }
+                if let Some(client) = self.ytm.as_ref() {
+                    if let Err(err) = self.audio.play_http(
+                        self.runtime.handle().clone(),
+                        client.http_client().clone(),
+                        url,
+                        content_length,
+                        duration,
+                    ) {
+                        self.status_banner = Some(format!("Audio error: {err}"));
+                    }
+                }
+            }
+            BackendMsg::StreamFailed { video_id, error } => {
+                let is_current = self
+                    .queue
+                    .current_track()
+                    .is_some_and(|t| t.video_id == video_id);
+                if is_current {
+                    self.snapshot.status = PlaybackStatus::Stopped;
+                    self.status_banner = Some(format!("Stream error: {error}"));
+                }
+            }
+            BackendMsg::DownloadFinished { title, result } => {
+                self.downloads = list_downloaded_files(&self.config.resolved_downloads_dir());
+                self.downloading_ids.clear();
+                match result {
+                    Ok(path) => {
+                        self.status_banner = Some(format!(
+                            "Downloaded \"{title}\" -> {}",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_banner = Some(format!("Download failed: {err}"));
+                    }
+                }
+            }
+            BackendMsg::OAuthCodeReady(Ok((client, code))) => {
+                self.status_banner = Some(format!(
+                    "Open {} and enter code: {}",
+                    code.verification_url, code.user_code
+                ));
+                self.oauth_pending = Some((client, code));
+            }
+            BackendMsg::OAuthCodeReady(Err(err)) => {
+                self.status_banner = Some(format!("OAuth start failed: {err}"));
+            }
+            BackendMsg::OAuthSignedIn(Ok(_tokens)) => {
+                self.oauth_pending = None;
+                self.status_banner = Some("Signed in via Google OAuth2!".to_owned());
+                self.load_home();
+            }
+            BackendMsg::OAuthSignedIn(Err(err)) => {
+                self.status_banner = Some(format!("OAuth sign-in failed: {err}"));
+            }
+        }
+        let _ = cx;
+    }
+
+    fn handle_audio_event(&mut self, event: AudioEvent, cx: &mut Context<Self>) {
+        match event {
+            AudioEvent::Loading => {
+                self.snapshot.status = PlaybackStatus::Loading;
+            }
+            AudioEvent::Started { duration } => {
+                self.snapshot.status = PlaybackStatus::Playing;
+                if duration.is_some() {
+                    self.snapshot.duration = duration;
+                }
+                self.status_banner = None;
+                self.dispatch_plugin_event(PluginEvent::PlaybackChanged(PlaybackStatus::Playing));
+            }
+            AudioEvent::Paused => {
+                self.snapshot.status = PlaybackStatus::Paused;
+                self.dispatch_plugin_event(PluginEvent::PlaybackChanged(PlaybackStatus::Paused));
+            }
+            AudioEvent::Resumed => {
+                self.snapshot.status = PlaybackStatus::Playing;
+                self.dispatch_plugin_event(PluginEvent::PlaybackChanged(PlaybackStatus::Playing));
+            }
+            AudioEvent::Stopped => {
+                self.snapshot.status = PlaybackStatus::Stopped;
+                self.snapshot.spectrum = [0.0; 16];
+                self.dispatch_plugin_event(PluginEvent::PlaybackChanged(PlaybackStatus::Stopped));
+            }
+            AudioEvent::TrackEnded => {
+                self.next_track(cx);
+            }
+            AudioEvent::Error(err) => {
+                self.snapshot.status = PlaybackStatus::Stopped;
+                self.status_banner = Some(format!("Playback error: {err}"));
+                self.dispatch_plugin_event(PluginEvent::PlaybackChanged(PlaybackStatus::Stopped));
+            }
+        }
+    }
+
+    fn handle_plugin_command(&mut self, command: PluginCommand, cx: &mut Context<Self>) {
+        match command {
+            PluginCommand::SeekTo(pos) => {
+                self.seek_to(pos);
+            }
+            PluginCommand::SkipTrack | PluginCommand::NextTrack => {
+                self.next_track(cx);
+            }
+            PluginCommand::PrevTrack => {
+                self.prev_track(cx);
+            }
+            PluginCommand::TogglePlayPause => {
+                self.toggle_play_pause(cx);
+            }
+            PluginCommand::UpdateLyrics { video_id, lyrics } => {
+                if self
+                    .queue
+                    .current_track()
+                    .is_some_and(|t| t.video_id == video_id)
+                {
+                    self.lyrics = Some((video_id, lyrics));
+                }
+            }
+            PluginCommand::Notify { title, body } => {
+                self.status_banner = Some(format!("{title}: {body}"));
+            }
+        }
+    }
+
+    pub(crate) fn load_home(&mut self) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        self.is_loading_feed = true;
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.home().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::HomeLoaded(res));
+        });
+    }
+
+    pub(crate) fn load_explore(&mut self) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.explore().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::ExploreLoaded(res));
+        });
+    }
+
+    pub(crate) fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.nav_tab = NavTab::Search;
+        self.detail_page = None;
+        self.is_searching = true;
+        let Some(client) = self.ytm.clone() else {
+            self.is_searching = false;
+            self.status_banner = Some("Still connecting to YouTube Music...".to_owned());
+            cx.notify();
+            return;
+        };
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.search(&trimmed).await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::SearchLoaded(res));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_album(&mut self, browse_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        self.is_loading_feed = true;
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .album(&browse_id)
+                .await
+                .map(DetailPage::Album)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::DetailLoaded(res));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_artist(&mut self, browse_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        self.is_loading_feed = true;
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .artist(&browse_id)
+                .await
+                .map(DetailPage::Artist)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::DetailLoaded(res));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_playlist(&mut self, browse_id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        self.is_loading_feed = true;
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .playlist(&browse_id)
+                .await
+                .map(DetailPage::Playlist)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::DetailLoaded(res));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn play_track_now(&mut self, track: Track, cx: &mut Context<Self>) {
+        let cloned = self.queue.play_now(track).clone();
+        self.start_current_queue_track(Some(cloned), cx);
+    }
+
+    pub(crate) fn play_track_list(
+        &mut self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.queue.replace_all(tracks, start_index).cloned();
+        self.start_current_queue_track(current, cx);
+    }
+
+    pub(crate) fn enqueue_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        let was_empty = self.queue.current_track().is_none();
+        self.queue.enqueue(track.clone());
+        if was_empty {
+            self.start_current_queue_track(Some(track), cx);
+        } else {
+            self.status_banner = Some(format!("Queued \"{}\"", track.title));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn jump_queue(&mut self, index: usize, cx: &mut Context<Self>) {
+        let track = self.queue.jump_to(index).cloned();
+        self.start_current_queue_track(track, cx);
+    }
+
+    pub(crate) fn next_track(&mut self, cx: &mut Context<Self>) {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let next = self.queue.advance(seed).cloned();
+        if next.is_some() {
+            self.start_current_queue_track(next, cx);
+        } else {
+            self.audio.stop();
+            self.snapshot.status = PlaybackStatus::Stopped;
+            self.snapshot.position = Duration::ZERO;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn prev_track(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.position > Duration::from_secs(4) {
+            self.seek_to(Duration::ZERO);
+            return;
+        }
+        let prev = self.queue.previous().cloned();
+        self.start_current_queue_track(prev, cx);
+    }
+
+    fn start_current_queue_track(&mut self, track: Option<Track>, cx: &mut Context<Self>) {
+        let Some(track) = track else {
+            return;
+        };
+        self.snapshot.track = Some(track.clone());
+        self.snapshot.status = PlaybackStatus::Loading;
+        self.snapshot.position = Duration::ZERO;
+        self.snapshot.duration = track.duration;
+        self.lyrics = None;
+
+        self.dispatch_plugin_event(PluginEvent::TrackChanged(track.clone()));
+
+        // Play directly from offline downloads folder when cached locally.
+        if let Some(local_path) =
+            find_downloaded_track(&self.config.resolved_downloads_dir(), &track.video_id)
+        {
+            if let Err(err) = self.audio.play_file(local_path, track.duration) {
+                self.status_banner = Some(format!("Local playback failed: {err}"));
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(client) = self.ytm.clone() else {
+            self.snapshot.status = PlaybackStatus::Stopped;
+            self.status_banner = Some("YouTube Music client is not ready yet".to_owned());
+            cx.notify();
+            return;
+        };
+
+        let tx = self.backend_tx.clone();
+        let quality = self.config.audio.preferred_quality;
+        let video_id = track.video_id.clone();
+        let duration_hint = track.duration;
+        self.runtime.spawn(async move {
+            match client.resolve_audio_stream(&video_id, quality).await {
+                Ok(stream) => {
+                    let _ = tx.send(BackendMsg::StreamReady {
+                        video_id,
+                        url: stream.url,
+                        content_length: stream.content_length,
+                        duration: stream.duration.or(duration_hint),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendMsg::StreamFailed {
+                        video_id,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        match self.snapshot.status {
+            PlaybackStatus::Playing | PlaybackStatus::Paused => self.audio.toggle_play_pause(),
+            PlaybackStatus::Stopped => {
+                if let Some(track) = self.queue.current_track().cloned() {
+                    self.start_current_queue_track(Some(track), cx);
+                }
+            }
+            PlaybackStatus::Loading => {}
+        }
+    }
+
+    pub(crate) fn seek_to(&mut self, pos: Duration) {
+        self.snapshot.position = pos;
+        self.audio.seek(pos);
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.config.audio.volume = clamped;
+        self.snapshot.volume = clamped;
+        if clamped > 0.0 && self.config.audio.muted {
+            self.config.audio.muted = false;
+            self.snapshot.muted = false;
+        }
+        self.audio.apply_config(&self.config.audio);
+        self.save_config();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.config.audio.muted = !self.config.audio.muted;
+        self.snapshot.muted = self.config.audio.muted;
+        self.audio.apply_config(&self.config.audio);
+        self.save_config();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        let next = !self.queue.shuffle();
+        self.queue.set_shuffle(next);
+        self.snapshot.shuffle = next;
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        let next = self.queue.repeat().next();
+        self.queue.set_repeat(next);
+        self.snapshot.repeat = next;
+        cx.notify();
+    }
+
+    pub(crate) fn fill_radio_from_current(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        let Some(video_id) = self.queue.current_track().map(|t| t.video_id.clone()) else {
+            self.status_banner = Some("Play a track first to load YouTube Music Radio".to_owned());
+            cx.notify();
+            return;
+        };
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client.radio_tracks(&video_id).await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::RadioLoaded(res));
+        });
+    }
+
+    pub(crate) fn download_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        if !self.downloading_ids.insert(track.video_id.clone()) {
+            return;
+        }
+        let dir = self.config.resolved_downloads_dir();
+        let quality = self.config.audio.preferred_quality;
+        let tx = self.backend_tx.clone();
+        let title = track.title.clone();
+        self.status_banner = Some(format!("Downloading \"{title}\"..."));
+
+        self.runtime.spawn(async move {
+            let res = download_track(&client, &track, &dir, quality)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::DownloadFinished { title, result: res });
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn play_local_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let file_stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Offline Track")
+            .to_owned();
+        let track = Track {
+            video_id: format!("local:{file_stem}"),
+            title: file_stem,
+            artists: Vec::new(),
+            album: None,
+            duration: None,
+            thumbnails: Vec::new(),
+            is_explicit: false,
+        };
+        self.queue.play_now(track.clone());
+        self.snapshot.track = Some(track);
+        self.snapshot.status = PlaybackStatus::Loading;
+        self.snapshot.position = Duration::ZERO;
+        self.lyrics = None;
+        if let Err(err) = self.audio.play_file(path, None) {
+            self.status_banner = Some(format!("Playback error: {err}"));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_eq_preset(&mut self, preset_idx: usize, cx: &mut Context<Self>) {
+        if let Some(preset) = EQ_PRESETS.get(preset_idx) {
+            self.config.audio.eq_enabled = preset.name != "Flat";
+            self.config.audio.eq_gains_db = preset.gains_db;
+            self.audio.apply_config(&self.config.audio);
+            self.save_config();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_eq_band(&mut self, band: usize, gain_db: f32, cx: &mut Context<Self>) {
+        if band < 10 {
+            self.config.audio.eq_enabled = true;
+            self.config.audio.eq_gains_db[band] = gain_db.clamp(-12.0, 12.0);
+            self.audio.apply_config(&self.config.audio);
+            self.save_config();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_eq_enabled(&mut self, cx: &mut Context<Self>) {
+        self.config.audio.eq_enabled = !self.config.audio.eq_enabled;
+        self.audio.apply_config(&self.config.audio);
+        self.save_config();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_compressor(&mut self, cx: &mut Context<Self>) {
+        self.config.audio.compressor_enabled = !self.config.audio.compressor_enabled;
+        self.audio.apply_config(&self.config.audio);
+        self.save_config();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_skip_silences(&mut self, cx: &mut Context<Self>) {
+        self.config.audio.skip_silences = !self.config.audio.skip_silences;
+        self.audio.apply_config(&self.config.audio);
+        self.save_config();
+        cx.notify();
+    }
+
+    pub(crate) fn set_crossfade_ms(&mut self, ms: u32, cx: &mut Context<Self>) {
+        self.config.audio.crossfade_ms = ms;
+        self.audio.apply_config(&self.config.audio);
+        self.save_config();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_plugin(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        let currently_enabled = self
+            .plugins_state
+            .iter()
+            .find(|(meta, _)| meta.id == id)
+            .map(|(_, enabled)| *enabled)
+            .unwrap_or(false);
+        let next = !currently_enabled;
+        self.runtime.block_on(self.plugin_host.set_enabled(id, next));
+        self.plugins_state = self.runtime.block_on(self.plugin_host.snapshot());
+        self.config.set_plugin_enabled(id, next);
+        self.save_config();
+        cx.notify();
+    }
+
+    pub(crate) fn set_theme_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+        self.config.theme.preset = preset.to_owned();
+        self.palette = ThemePalette::from_config(&self.config.theme);
+        let palette = self.palette;
+        self.search_input.update(cx, |i, cx| i.set_palette(palette, cx));
+        self.cookie_input.update(cx, |i, cx| i.set_palette(palette, cx));
+        self.scrobble_token_input
+            .update(cx, |i, cx| i.set_palette(palette, cx));
+        self.save_config();
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        let next = next_theme_preset(&self.config.theme.preset);
+        self.set_theme_preset(next, cx);
+    }
+
+    pub(crate) fn apply_cookie_auth(&mut self, cx: &mut Context<Self>) {
+        let raw = self.cookie_input.read(cx).text().trim().to_owned();
+        let cookie = (!raw.is_empty()).then_some(raw);
+        self.ytm_connecting = true;
+        self.status_banner = Some("Reconnecting YouTube Music session...".to_owned());
+        self.connect_ytm(cookie);
+        cx.notify();
+    }
+
+    pub(crate) fn start_oauth_login(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        let tx = self.backend_tx.clone();
+        self.status_banner = Some("Requesting Google device authorization code...".to_owned());
+        self.runtime.spawn(async move {
+            let res = client.request_oauth_code().await.map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::OAuthCodeReady(res));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn complete_oauth_login(&mut self, cx: &mut Context<Self>) {
+        let (Some(client), Some((oauth_client, code))) =
+            (self.ytm.clone(), self.oauth_pending.clone())
+        else {
+            return;
+        };
+        let tx = self.backend_tx.clone();
+        self.status_banner = Some("Polling Google OAuth2 authorization...".to_owned());
+        self.runtime.spawn(async move {
+            let res = match client.poll_oauth_token(&oauth_client, &code).await {
+                Ok(tokens) => client
+                    .sign_in_with_tokens(tokens.clone())
+                    .await
+                    .map(|_| tokens)
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::OAuthSignedIn(res));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn save_scrobbler_token(&mut self, cx: &mut Context<Self>) {
+        let token = self.scrobble_token_input.read(cx).text().trim().to_owned();
+        let entry = self
+            .config
+            .plugins
+            .entry("scrobbler".to_owned())
+            .or_default();
+        if let Some(obj) = entry.settings.as_object_mut() {
+            obj.insert("listenbrainz_token".to_owned(), serde_json::json!(token));
+        } else {
+            entry.settings = serde_json::json!({ "listenbrainz_token": token });
+        }
+        self.save_config();
+        self.status_banner = Some("Saved ListenBrainz token".to_owned());
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_mini_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mini_mode = !self.mini_mode;
+        if self.mini_mode {
+            window.resize(size(px(520.0), px(140.0)));
+        } else {
+            window.resize(size(px(1180.0), px(760.0)));
+        }
+        cx.notify();
+    }
+
+    fn save_config(&self) {
+        if let Err(err) = self.config.save(&self.config_path) {
+            warn!(%err, "failed to save configuration");
+        }
+    }
+
+    fn action_toggle_play(&mut self, _: &TogglePlayPause, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_play_pause(cx);
+    }
+
+    fn action_next(&mut self, _: &NextTrack, _: &mut Window, cx: &mut Context<Self>) {
+        self.next_track(cx);
+    }
+
+    fn action_prev(&mut self, _: &PrevTrack, _: &mut Window, cx: &mut Context<Self>) {
+        self.prev_track(cx);
+    }
+
+    fn action_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.search_input.focus_handle(cx));
+    }
+
+    fn action_toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mute(cx);
+    }
+
+    fn action_quit(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
+        cx.quit();
+    }
+}
+
+impl Render for PineappleApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+
+        let root = div()
+            .key_context("PmApp")
+            .track_focus(&self.focus_handle(cx))
+            .on_action(cx.listener(Self::action_toggle_play))
+            .on_action(cx.listener(Self::action_next))
+            .on_action(cx.listener(Self::action_prev))
+            .on_action(cx.listener(Self::action_focus_search))
+            .on_action(cx.listener(Self::action_toggle_mute))
+            .on_action(cx.listener(Self::action_quit))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.bg)
+            .text_color(p.text);
+
+        if self.mini_mode {
+            return root.child(views::render_mini_player(self, window, cx));
+        }
+
+        root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(views::render_sidebar(self, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(views::render_topbar(self, cx))
+                        .when_some(self.status_banner.clone(), |el, banner| {
+                            el.child(
+                                div()
+                                    .px_5()
+                                    .py_2()
+                                    .bg(p.accent_soft)
+                                    .border_b_1()
+                                    .border_color(p.border)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .child(SharedString::from(banner)),
+                            )
+                        })
+                        .child(views::render_main_content(self, cx)),
+                ),
+        )
+        .child(views::render_player_bar(self, cx))
+    }
+}

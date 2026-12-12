@@ -1,0 +1,125 @@
+//! Navigation state, detail pages, EQ presets, and async backend messages for `pm-app`.
+
+use std::path::PathBuf;
+
+use pm_core::{HomeSection, SearchResults, Track};
+use pm_ytm::{
+    AlbumDetail, ArtistDetail, DeviceAndUserCode, ExploreData, OAuth2ClientID, OAuth2Tokens,
+    PlaylistDetail, YtmClient,
+};
+
+/// Primary sidebar navigation tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavTab {
+    Home,
+    Explore,
+    Search,
+    Queue,
+    Lyrics,
+    Downloads,
+    Equalizer,
+    Plugins,
+}
+
+impl NavTab {
+    pub const ALL: [Self; 8] = [
+        Self::Home,
+        Self::Explore,
+        Self::Search,
+        Self::Queue,
+        Self::Lyrics,
+        Self::Downloads,
+        Self::Equalizer,
+        Self::Plugins,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Explore => "Explore",
+            Self::Search => "Search",
+            Self::Queue => "Queue",
+            Self::Lyrics => "Lyrics",
+            Self::Downloads => "Downloads",
+            Self::Equalizer => "Equalizer & DSP",
+            Self::Plugins => "Plugins & Settings",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Home => "HM",
+            Self::Explore => "EX",
+            Self::Search => "SR",
+            Self::Queue => "QU",
+            Self::Lyrics => "LY",
+            Self::Downloads => "DL",
+            Self::Equalizer => "EQ",
+            Self::Plugins => "PL",
+        }
+    }
+}
+
+/// Optional drill-down detail page pushed over browse/search views.
+#[derive(Debug, Clone)]
+pub enum DetailPage {
+    Album(AlbumDetail),
+    Artist(ArtistDetail),
+    Playlist(PlaylistDetail),
+}
+
+/// Curated 10-band equalizer presets (`31 Hz .. 16 kHz`).
+#[derive(Debug, Clone, Copy)]
+pub struct EqPreset {
+    pub name: &'static str,
+    pub gains_db: [f32; 10],
+}
+
+pub const EQ_PRESETS: &[EqPreset] = &[
+    EqPreset {
+        name: "Flat",
+        gains_db: [0.0; 10],
+    },
+    EqPreset {
+        name: "Bass Boost",
+        gains_db: [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    EqPreset {
+        name: "Vocal",
+        gains_db: [-2.0, -1.5, 0.0, 2.0, 4.0, 4.5, 3.0, 1.0, 0.0, -1.0],
+    },
+    EqPreset {
+        name: "Rock",
+        gains_db: [4.0, 3.0, 1.5, -1.0, -1.5, 0.5, 2.5, 3.5, 4.0, 3.5],
+    },
+    EqPreset {
+        name: "Electronic",
+        gains_db: [5.5, 4.5, 2.0, -1.0, -1.5, 0.5, 2.0, 3.5, 4.5, 5.0],
+    },
+];
+
+/// Messages sent from Tokio background tasks back to the GPUI view loop.
+pub enum BackendMsg {
+    YtmReady(Result<YtmClient, String>),
+    HomeLoaded(Result<Vec<HomeSection>, String>),
+    ExploreLoaded(Result<ExploreData, String>),
+    SearchLoaded(Result<SearchResults, String>),
+    DetailLoaded(Result<DetailPage, String>),
+    RadioLoaded(Result<Vec<Track>, String>),
+    StreamReady {
+        video_id: String,
+        url: String,
+        content_length: Option<u64>,
+        duration: Option<std::time::Duration>,
+    },
+    StreamFailed {
+        video_id: String,
+        error: String,
+    },
+    DownloadFinished {
+        title: String,
+        result: Result<PathBuf, String>,
+    },
+    OAuthCodeReady(Result<(OAuth2ClientID, DeviceAndUserCode), String>),
+    OAuthSignedIn(Result<OAuth2Tokens, String>),
+}
