@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/pm-core",
+    "crates/pm-ytm",
 ]
 
 [workspace.package]
