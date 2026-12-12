@@ -9,6 +9,7 @@ use pm_core::{
 };
 use pm_ytm::YtmClient;
 use serde::Deserialize;
+use tokio::sync::RwLock;
 use tracing::debug;
 
 #[derive(Debug, Deserialize)]
@@ -21,7 +22,7 @@ struct LrcLibResponse {
 /// Fetches synced lyrics from LRCLIB with fallback to YouTube Music's lyrics endpoint.
 pub struct LyricsPlugin {
     http: reqwest::Client,
-    ytm: Option<YtmClient>,
+    ytm: RwLock<Option<YtmClient>>,
 }
 
 impl LyricsPlugin {
@@ -30,7 +31,15 @@ impl LyricsPlugin {
             .timeout(Duration::from_secs(6))
             .build()
             .unwrap_or_default();
-        Self { http, ytm }
+        Self {
+            http,
+            ytm: RwLock::new(ytm),
+        }
+    }
+
+    /// Updates the live YouTube Music client used as fallback when LRCLIB has no match.
+    pub async fn set_ytm(&self, client: YtmClient) {
+        *self.ytm.write().await = Some(client);
     }
 
     /// Parses standard `[mm:ss.xx]` or `[mm:ss.xxx]` LRC text into chronological [`LyricLine`] entries.
@@ -125,7 +134,8 @@ impl LyricsPlugin {
         if let Some(lrclib) = self.fetch_lrclib(track).await {
             return Some(lrclib);
         }
-        if let Some(ytm) = &self.ytm {
+        let ytm_opt = self.ytm.read().await.clone();
+        if let Some(ytm) = ytm_opt {
             if let Ok(Some(ytm_lyrics)) = ytm.lyrics(&track.video_id).await {
                 return Some(ytm_lyrics);
             }

@@ -14,7 +14,7 @@ use pm_core::{
     AppConfig, HomeSection, Lyrics, PlaybackSnapshot, PlaybackStatus, PluginCommand, PluginEvent,
     PluginHost, PluginMetadata, QueueState, SearchResults, Track,
 };
-use pm_plugins::{download_track, find_downloaded_track, list_downloaded_files};
+use pm_plugins::{LyricsPlugin, download_track, find_downloaded_track, list_downloaded_files};
 use pm_ytm::{DeviceAndUserCode, ExploreData, OAuth2ClientID, YtmClient};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -61,6 +61,7 @@ pub struct PineappleApp {
     pub(crate) ytm_connecting: bool,
     pub(crate) audio: AudioEngine,
     pub(crate) plugin_host: Arc<PluginHost>,
+    pub(crate) lyrics_plugin: Arc<LyricsPlugin>,
 
     pub(crate) backend_tx: mpsc::UnboundedSender<BackendMsg>,
 
@@ -105,6 +106,7 @@ impl PineappleApp {
         config_path: PathBuf,
         config: AppConfig,
         plugin_host: Arc<PluginHost>,
+        lyrics_plugin: Arc<LyricsPlugin>,
         plugin_cmd_rx: mpsc::UnboundedReceiver<PluginCommand>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -128,9 +130,8 @@ impl PineappleApp {
         }
 
         cx.subscribe(&search_input, |this, _, ev: &TextInputEvent, cx| {
-            if let TextInputEvent::Submitted(query) = ev {
-                this.submit_search(query.clone(), cx);
-            }
+            let TextInputEvent::Submitted(query) = ev;
+            this.submit_search(query.clone(), cx);
         })
         .detach();
 
@@ -150,6 +151,7 @@ impl PineappleApp {
             ytm_connecting: true,
             audio,
             plugin_host,
+            lyrics_plugin,
             backend_tx,
             nav_tab: NavTab::Home,
             detail_page: None,
@@ -278,6 +280,11 @@ impl PineappleApp {
         match msg {
             BackendMsg::YtmReady(Ok(client)) => {
                 info!("YouTube Music InnerTube session initialized");
+                let lyrics_plugin = self.lyrics_plugin.clone();
+                let ytm_for_lyrics = client.clone();
+                self.runtime.spawn(async move {
+                    lyrics_plugin.set_ytm(ytm_for_lyrics).await;
+                });
                 self.ytm = Some(client);
                 self.ytm_connecting = false;
                 self.status_banner = None;

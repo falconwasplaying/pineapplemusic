@@ -45,8 +45,10 @@ fn main() {
 
     let (plugin_host, plugin_cmd_rx) = PluginHost::new();
     let plugin_host = Arc::new(plugin_host);
-    let media_controls =
+    let builtins =
         runtime.block_on(register_builtin_plugins(&plugin_host, &config, None, None));
+    let media_controls = builtins.media_controls;
+    let lyrics_plugin = builtins.lyrics;
 
     let rt_handle = runtime.handle().clone();
     let mut runtime_opt = Some(runtime);
@@ -62,6 +64,7 @@ fn main() {
             let rt = runtime_opt.take().expect("runtime initialized once");
             let cmd_rx = plugin_cmd_rx_opt.take().expect("cmd_rx initialized once");
             let host = plugin_host.clone();
+            let lyrics = lyrics_plugin.clone();
             let cfg = config.clone();
             let cfg_path = config_path.clone();
 
@@ -76,7 +79,9 @@ fn main() {
                         ..Default::default()
                     },
                     move |_window, cx| {
-                        cx.new(|cx| PineappleApp::new(rt, cfg_path, cfg, host, cmd_rx, cx))
+                        cx.new(|cx| {
+                            PineappleApp::new(rt, cfg_path, cfg, host, lyrics, cmd_rx, cx)
+                        })
                     },
                 )
                 .expect("failed to open main window");
