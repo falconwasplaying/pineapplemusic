@@ -1,6 +1,6 @@
 //! Core GPUI application controller coordinating YTM, AudioEngine, PluginHost, and views.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +21,7 @@ use tracing::{error, info, warn};
 
 use crate::components::{SliderState, TextInput, TextInputEvent};
 use crate::live_views::{PlaybackBarView, SpectrumView};
-use crate::state::{BackendMsg, DetailPage, EQ_PRESETS, NavTab};
+use crate::state::{BackendMsg, DetailPage, EQ_PRESETS, NavTab, WatchTab};
 use crate::theme::{ThemePalette, next_theme_preset};
 use crate::views;
 
@@ -68,7 +68,11 @@ pub struct PineappleApp {
 
     pub(crate) nav_tab: NavTab,
     pub(crate) detail_page: Option<DetailPage>,
+    pub(crate) sidebar_collapsed: bool,
+    pub(crate) now_playing_open: bool,
+    pub(crate) watch_tab: WatchTab,
     pub(crate) mini_mode: bool,
+    pub(crate) shelf_offsets: HashMap<String, usize>,
 
     pub(crate) search_input: Entity<TextInput>,
     pub(crate) cookie_input: Entity<TextInput>,
@@ -118,7 +122,9 @@ impl PineappleApp {
         let (audio, audio_rx) = AudioEngine::spawn(&config.audio);
         let (backend_tx, backend_rx) = mpsc::unbounded_channel();
 
-        let search_input = cx.new(|cx| TextInput::new("Search songs, albums, artists...", palette, cx));
+        let search_input = cx.new(|cx| {
+            TextInput::new("Search songs, albums, artists, podcasts", palette, cx).frameless()
+        });
         let cookie_input =
             cx.new(|cx| TextInput::new("Optional YouTube Music Cookie header...", palette, cx));
         let scrobble_token_input =
@@ -165,7 +171,11 @@ impl PineappleApp {
             backend_tx,
             nav_tab: NavTab::Home,
             detail_page: None,
+            sidebar_collapsed: false,
+            now_playing_open: false,
+            watch_tab: WatchTab::UpNext,
             mini_mode: false,
+            shelf_offsets: HashMap::new(),
             search_input,
             cookie_input,
             scrobble_token_input,
@@ -256,15 +266,23 @@ impl PineappleApp {
                                     bar.update_progress(pos, dur, cx);
                                 });
 
-                                if app.detail_page.is_none() && app.nav_tab == NavTab::Equalizer {
+                                let showing_equalizer = !app.now_playing_open
+                                    && app.detail_page.is_none()
+                                    && app.nav_tab == NavTab::Equalizer;
+                                let showing_lyrics = (app.now_playing_open
+                                    && app.watch_tab == WatchTab::Lyrics)
+                                    || (!app.now_playing_open
+                                        && app.detail_page.is_none()
+                                        && app.nav_tab == NavTab::Lyrics);
+
+                                if showing_equalizer {
                                     let spectrum = app.audio.spectrum();
                                     app.snapshot.spectrum = spectrum;
                                     let palette = app.palette;
                                     app.spectrum_view.update(cx, |view, cx| {
                                         view.update_spectrum(spectrum, palette, cx);
                                     });
-                                } else if app.detail_page.is_none() && app.nav_tab == NavTab::Lyrics
-                                {
+                                } else if showing_lyrics {
                                     let active_idx = app
                                         .lyrics
                                         .as_ref()
@@ -353,6 +371,7 @@ impl PineappleApp {
             BackendMsg::HomeLoaded(Ok(sections)) => {
                 self.is_loading_feed = false;
                 self.home_sections = sections;
+                self.shelf_offsets.retain(|k, _| !k.starts_with("home_"));
             }
             BackendMsg::HomeLoaded(Err(err)) => {
                 self.is_loading_feed = false;
@@ -369,6 +388,7 @@ impl PineappleApp {
                 self.is_searching = false;
                 self.search_results = Some(results);
                 self.status_banner = None;
+                self.shelf_offsets.retain(|k, _| !k.starts_with("search_"));
             }
             BackendMsg::SearchLoaded(Err(err)) => {
                 self.is_searching = false;
@@ -570,6 +590,7 @@ impl PineappleApp {
         }
         self.nav_tab = NavTab::Search;
         self.detail_page = None;
+        self.now_playing_open = false;
         self.sync_live_views(cx);
         self.is_searching = true;
         let Some(client) = self.ytm.clone() else {
@@ -959,6 +980,7 @@ impl PineappleApp {
     pub(crate) fn select_nav_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
         self.nav_tab = tab;
         self.detail_page = None;
+        self.now_playing_open = false;
         if tab == NavTab::Lyrics {
             self.last_lyric_active_idx = self
                 .lyrics
@@ -969,6 +991,61 @@ impl PineappleApp {
         }
         self.sync_live_views(cx);
         cx.notify();
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_now_playing(&mut self, cx: &mut Context<Self>) {
+        self.now_playing_open = !self.now_playing_open;
+        if self.now_playing_open && self.watch_tab == WatchTab::Lyrics {
+            self.last_lyric_active_idx = self
+                .lyrics
+                .as_ref()
+                .and_then(|(_, l)| l.active_line_at(self.snapshot.position));
+        }
+        self.sync_live_views(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_watch_tab(&mut self, tab: WatchTab, cx: &mut Context<Self>) {
+        self.watch_tab = tab;
+        if tab == WatchTab::Lyrics {
+            self.last_lyric_active_idx = self
+                .lyrics
+                .as_ref()
+                .and_then(|(_, l)| l.active_line_at(self.snapshot.position));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn page_shelf(
+        &mut self,
+        key: String,
+        delta: isize,
+        total: usize,
+        page_size: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let max_offset = total.saturating_sub(page_size);
+        let cur = self.shelf_offsets.get(&key).copied().unwrap_or(0);
+        let next = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            (cur + delta as usize).min(max_offset)
+        };
+        if next != cur {
+            self.shelf_offsets.insert(key, next);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn download_current_track(&mut self, cx: &mut Context<Self>) {
+        if let Some(track) = self.snapshot.track.clone() {
+            self.download_track(track, cx);
+        }
     }
 
     pub(crate) fn clear_queue(&mut self, cx: &mut Context<Self>) {
@@ -985,9 +1062,13 @@ impl PineappleApp {
     fn sync_live_views(&self, cx: &mut Context<Self>) {
         let snapshot = self.snapshot.clone();
         let palette = self.palette;
-        let lyrics_active = self.nav_tab == NavTab::Lyrics && self.detail_page.is_none();
+        let now_playing_open = self.now_playing_open;
+        let is_downloading = snapshot
+            .track
+            .as_ref()
+            .is_some_and(|t| self.downloading_ids.contains(&t.video_id));
         self.player_bar.update(cx, |bar, cx| {
-            bar.sync(snapshot, palette, lyrics_active, cx);
+            bar.sync(snapshot, palette, now_playing_open, is_downloading, cx);
         });
         let spectrum = self.snapshot.spectrum;
         self.spectrum_view.update(cx, |view, cx| {
@@ -1149,38 +1230,38 @@ impl Render for PineappleApp {
         let body = if self.mini_mode {
             root.child(views::render_mini_player(self, window, cx))
         } else {
-            root.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_row()
-                    .child(views::render_sidebar(self, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .child(views::render_topbar(self, cx))
-                            .when_some(self.status_banner.clone(), |el, banner| {
-                                el.child(
-                                    div()
-                                        .px_5()
-                                        .py_2()
-                                        .bg(p.accent_soft)
-                                        .border_b_1()
-                                        .border_color(p.border)
-                                        .text_xs()
-                                        .text_color(p.text)
-                                        .child(SharedString::from(banner)),
-                                )
-                            })
-                            .child(views::render_main_content(self, cx)),
-                    ),
-            )
-            .child(self.player_bar.clone())
+            root.child(views::render_topbar(self, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_row()
+                        .child(views::render_sidebar(self, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .when_some(self.status_banner.clone(), |el, banner| {
+                                    el.child(
+                                        div()
+                                            .px_6()
+                                            .py_2()
+                                            .bg(p.accent_soft)
+                                            .border_b_1()
+                                            .border_color(p.border)
+                                            .text_xs()
+                                            .text_color(p.text)
+                                            .child(SharedString::from(banner)),
+                                    )
+                                })
+                                .child(views::render_main_content(self, cx)),
+                        ),
+                )
+                .child(self.player_bar.clone())
         };
 
         image_cache(self.artwork_cache.clone())

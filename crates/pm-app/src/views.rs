@@ -1,48 +1,93 @@
-//! Native GPUI views for sidebar, browse/search pages, lyrics, equalizer, plugins, and player bar.
+//! Native GPUI views styled after `music.youtube.com`: docked chrome, collapsible rail,
+//! 3-column Quick Picks, carousel shelves, Explore grid, Watch split drawer, and DSP/Plugin panels.
 
 use gpui::{
     AnyElement, Context, CursorStyle, Div, ElementId, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
-    img, prelude::FluentBuilder, px,
+    img, prelude::FluentBuilder, px, rgb,
 };
 use pm_core::config::EQ_BAND_FREQUENCIES_HZ;
-use pm_core::{AlbumSummary, ArtistSummary, PlaybackStatus, PlaylistSummary, Track};
+use pm_core::{
+    AlbumSummary, ArtistSummary, PlaybackStatus, PlaylistSummary, Track,
+};
 
 use crate::app::PineappleApp;
 use crate::components::horizontal_slider;
 use crate::icons::{MaterialIcon, material_icon};
-use crate::state::{DetailPage, EQ_PRESETS, NavTab};
+use crate::state::{DetailPage, EQ_PRESETS, NavTab, WatchTab};
 use crate::theme::{THEME_PRESETS, ThemePalette};
 
 const QUICK_SEARCH_TOPICS: &[&str] = &[
+    "Focus",
+    "Relax",
+    "Feel good",
+    "Energize",
     "Lo-Fi Beats",
-    "YOASOBI",
     "Synthwave",
-    "Daft Punk",
-    "Acoustic Chill",
     "City Pop",
+    "Acoustic Chill",
+    "Workout",
+    "Party",
 ];
 
-fn action_pill<V: 'static>(
+const MOOD_ACCENTS: &[u32] = &[
+    0xff0033, 0x3ea6ff, 0x2ba640, 0xfbbf24, 0xc084fc, 0xfb7185, 0x38bdf8, 0xf97316,
+];
+
+/// Compact circular ghost icon button (no background until hovered), generic across view types.
+pub(crate) fn ghost_icon_btn<V: 'static>(
     id: impl Into<ElementId>,
-    icon: Option<MaterialIcon>,
-    label: Option<SharedString>,
+    icon: MaterialIcon,
+    icon_px: f32,
+    btn_px: f32,
     active: bool,
     p: ThemePalette,
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    let bg = if active { p.accent } else { p.surface };
-    let fg = if active { p.bg } else { p.text };
+    let fg = if active { p.accent } else { p.text };
+
+    div()
+        .id(id)
+        .size(px(btn_px))
+        .flex_shrink_0()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(p.surface_hover))
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .child(material_icon(icon, icon_px, fg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pill_btn<V: 'static>(
+    id: impl Into<ElementId>,
+    icon: Option<MaterialIcon>,
+    label: Option<SharedString>,
+    primary_white: bool,
+    active: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    let (bg, fg, border) = if primary_white {
+        (p.text, p.bg, p.text)
+    } else if active {
+        (p.accent, rgb(0xffffff), p.accent)
+    } else {
+        (p.surface, p.text, p.border)
+    };
 
     let mut el = div()
         .id(id)
-        .px(if label.is_some() { px(11.) } else { px(8.) })
-        .py_1p5()
-        .rounded_md()
+        .h(px(34.))
+        .px(if label.is_some() { px(14.) } else { px(9.) })
+        .rounded_full()
         .bg(bg)
         .border_1()
-        .border_color(if active { p.accent } else { p.border })
+        .border_color(border)
         .flex()
         .flex_row()
         .items_center()
@@ -53,8 +98,8 @@ fn action_pill<V: 'static>(
         .text_color(fg)
         .cursor(CursorStyle::PointingHand)
         .hover(move |s| {
-            if active {
-                s.opacity(0.9)
+            if primary_white || active {
+                s.opacity(0.88)
             } else {
                 s.bg(p.surface_hover)
             }
@@ -70,46 +115,65 @@ fn action_pill<V: 'static>(
     el
 }
 
-fn pill_button<V: 'static>(
+fn chip_pill(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    active: bool,
     p: ThemePalette,
-    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-    cx: &mut Context<V>,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
 ) -> impl IntoElement {
-    action_pill(id, None, Some(label.into()), active, p, on_click, cx)
+    div()
+        .id(id)
+        .h(px(34.))
+        .px_3p5()
+        .rounded_lg()
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(p.text)
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(p.surface_hover))
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .child(label.into())
 }
 
-fn icon_pill<V: 'static>(
+fn carousel_arrow_btn(
     id: impl Into<ElementId>,
     icon: MaterialIcon,
-    label: impl Into<SharedString>,
-    active: bool,
+    enabled: bool,
     p: ThemePalette,
-    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-    cx: &mut Context<V>,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
 ) -> impl IntoElement {
-    action_pill(id, Some(icon), Some(label.into()), active, p, on_click, cx)
+    div()
+        .id(id)
+        .size(px(32.))
+        .rounded_full()
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(enabled, |el| {
+            el.cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(p.surface_hover))
+                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        })
+        .when(!enabled, |el| el.opacity(0.35))
+        .child(material_icon(icon, 18.0, p.text))
 }
 
-pub(crate) fn icon_button<V: 'static>(
-    id: impl Into<ElementId>,
-    icon: MaterialIcon,
-    active: bool,
-    p: ThemePalette,
-    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-    cx: &mut Context<V>,
-) -> impl IntoElement {
-    action_pill(id, Some(icon), None, active, p, on_click, cx)
-}
-
-pub(crate) fn artwork(url: Option<&str>, size_px: f32, p: ThemePalette) -> AnyElement {
+pub(crate) fn artwork(url: Option<&str>, size_px: f32, radius_px: f32, p: ThemePalette) -> AnyElement {
     if let Some(src) = url.filter(|u| !u.is_empty()) {
         img(src.to_owned())
             .size(px(size_px))
             .flex_shrink_0()
-            .rounded_md()
+            .rounded(px(radius_px))
             .object_fit(ObjectFit::Cover)
             .bg(p.surface_active)
             .into_any_element()
@@ -117,7 +181,7 @@ pub(crate) fn artwork(url: Option<&str>, size_px: f32, p: ThemePalette) -> AnyEl
         div()
             .size(px(size_px))
             .flex_shrink_0()
-            .rounded_md()
+            .rounded(px(radius_px))
             .bg(p.surface_active)
             .border_1()
             .border_color(p.border)
@@ -126,8 +190,8 @@ pub(crate) fn artwork(url: Option<&str>, size_px: f32, p: ThemePalette) -> AnyEl
             .justify_center()
             .child(material_icon(
                 MaterialIcon::MusicNote,
-                (size_px * 0.45).clamp(16.0, 44.0),
-                p.accent,
+                (size_px * 0.42).clamp(16.0, 56.0),
+                p.text_muted,
             ))
             .into_any_element()
     }
@@ -135,18 +199,50 @@ pub(crate) fn artwork(url: Option<&str>, size_px: f32, p: ThemePalette) -> AnyEl
 
 fn section_heading(title: impl Into<SharedString>, p: ThemePalette) -> Div {
     div()
-        .text_base()
+        .text_xl()
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(p.text)
         .child(title.into())
 }
 
-fn render_track_row(
+fn shelf_header(
+    strapline: Option<&str>,
+    title: impl Into<SharedString>,
+    right_slot: Option<AnyElement>,
+    p: ThemePalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .when_some(strapline.map(|s| s.to_uppercase()), |el, s| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text_muted)
+                            .child(SharedString::from(s)),
+                    )
+                })
+                .child(section_heading(title, p)),
+        )
+        .when_some(right_slot, |el, right| el.child(right))
+}
+
+fn render_compact_track_row(
     id_prefix: &str,
     idx: usize,
     track: &Track,
     is_current: bool,
     is_downloading: bool,
+    show_duration: bool,
     p: ThemePalette,
     cx: &mut Context<PineappleApp>,
 ) -> impl IntoElement {
@@ -154,25 +250,23 @@ fn render_track_row(
     let queue_track = track.clone();
     let dl_track = track.clone();
     let thumb = track.best_thumbnail().map(|t| t.url.as_str());
-    let subtitle = match &track.album {
-        Some(album) => format!("{} • {}", track.artists_display(), album.title),
-        None => track.artists_display(),
-    };
+    let mut sub_parts = vec![track.artists_display()];
+    if let Some(alb) = &track.album {
+        sub_parts.push(alb.title.clone());
+    }
+    if !show_duration && track.duration.is_some() {
+        sub_parts.push(track.duration_display());
+    }
+    let subtitle = sub_parts.join(" • ");
     let dur = track.duration_display();
 
     div()
         .id(SharedString::from(format!("{id_prefix}_row_{idx}")))
         .w_full()
-        .px_3()
-        .py_2()
+        .px_2()
+        .py_1p5()
         .rounded_md()
-        .bg(if is_current {
-            p.accent_soft
-        } else {
-            p.surface
-        })
-        .border_1()
-        .border_color(if is_current { p.accent } else { p.border })
+        .bg(if is_current { p.surface_active } else { p.bg })
         .flex()
         .flex_row()
         .items_center()
@@ -197,7 +291,7 @@ fn render_track_row(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.play_track_now(play_track.clone(), cx);
                 }))
-                .child(artwork(thumb, 42.0, p))
+                .child(artwork(thumb, 44.0, 4.0, p))
                 .child(
                     div()
                         .flex_1()
@@ -234,30 +328,35 @@ fn render_track_row(
                     .child("E"),
             )
         })
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_muted)
-                .w(px(44.))
-                .text_right()
-                .child(SharedString::from(dur)),
-        )
-        .child(icon_pill(
+        .when(show_duration, |el| {
+            el.child(
+                div()
+                    .w(px(44.))
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .text_right()
+                    .child(SharedString::from(dur)),
+            )
+        })
+        .child(ghost_icon_btn(
             SharedString::from(format!("{id_prefix}_q_{idx}")),
             MaterialIcon::Add,
-            "Queue",
+            18.0,
+            30.0,
             false,
             p,
             move |this, _, cx| this.enqueue_track(queue_track.clone(), cx),
             cx,
         ))
-        .child(icon_button(
+        .child(ghost_icon_btn(
             SharedString::from(format!("{id_prefix}_dl_{idx}")),
             if is_downloading {
                 MaterialIcon::Refresh
             } else {
                 MaterialIcon::Download
             },
+            17.0,
+            30.0,
             false,
             p,
             move |this, _, cx| this.download_track(dl_track.clone(), cx),
@@ -265,13 +364,100 @@ fn render_track_row(
         ))
 }
 
-fn render_album_card(
+fn render_track_grid(
+    id_prefix: &str,
+    tracks: &[Track],
+    current_id: Option<&str>,
+    app: &PineappleApp,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Div {
+    let mut grid = div().flex().flex_col().gap_1p5();
+    let visible: Vec<&Track> = tracks.iter().take(12).collect();
+
+    for (row_idx, chunk) in visible.chunks(3).enumerate() {
+        let mut row = div().flex().flex_row().gap_5();
+        for (col_idx, track) in chunk.iter().enumerate() {
+            let idx = row_idx * 3 + col_idx;
+            row = row.child(div().flex_1().min_w_0().child(render_compact_track_row(
+                id_prefix,
+                idx,
+                track,
+                current_id == Some(track.video_id.as_str()),
+                app.downloading_ids.contains(&track.video_id),
+                false,
+                p,
+                cx,
+            )));
+        }
+        for _ in chunk.len()..3 {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        grid = grid.child(row);
+    }
+    grid
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_shelf_card(
+    id: impl Into<ElementId>,
+    thumb: Option<&str>,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    circular: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    let art_size = 160.0;
+    let radius = if circular { art_size * 0.5 } else { 6.0 };
+
+    div()
+        .id(id)
+        .w(px(art_size + 12.0))
+        .flex_shrink_0()
+        .p_1p5()
+        .rounded_lg()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(p.surface))
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .child(artwork(thumb, art_size, radius, p))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .when(circular, |el| el.items_center())
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .truncate()
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .truncate()
+                        .child(subtitle.into()),
+                ),
+        )
+}
+
+fn render_album_shelf_card(
     id_prefix: &str,
     idx: usize,
     album: &AlbumSummary,
     p: ThemePalette,
     cx: &mut Context<PineappleApp>,
-) -> impl IntoElement {
+) -> AnyElement {
     let browse_id = album.browse_id.clone();
     let thumb = album.thumbnails.first().map(|t| t.url.as_str());
     let meta = match (&album.artist, &album.year) {
@@ -280,47 +466,26 @@ fn render_album_card(
         (None, Some(y)) => y.clone(),
         (None, None) => "Album".to_owned(),
     };
-
-    div()
-        .id(SharedString::from(format!("{id_prefix}_alb_{idx}")))
-        .w(px(164.))
-        .p_3()
-        .rounded_lg()
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.border)
-        .flex()
-        .flex_col()
-        .gap_2()
-        .cursor(CursorStyle::PointingHand)
-        .hover(move |s| s.bg(p.surface_hover))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_album(browse_id.clone(), cx);
-        }))
-        .child(artwork(thumb, 138.0, p))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .truncate()
-                .child(SharedString::from(album.title.clone())),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_muted)
-                .truncate()
-                .child(SharedString::from(meta)),
-        )
+    render_shelf_card(
+        SharedString::from(format!("{id_prefix}_alb_{idx}")),
+        thumb,
+        album.title.clone(),
+        meta,
+        false,
+        p,
+        move |this, _, cx| this.open_album(browse_id.clone(), cx),
+        cx,
+    )
+    .into_any_element()
 }
 
-fn render_playlist_card(
+fn render_playlist_shelf_card(
     id_prefix: &str,
     idx: usize,
     playlist: &PlaylistSummary,
     p: ThemePalette,
     cx: &mut Context<PineappleApp>,
-) -> impl IntoElement {
+) -> AnyElement {
     let browse_id = playlist.browse_id.clone();
     let thumb = playlist.thumbnails.first().map(|t| t.url.as_str());
     let subtitle = playlist
@@ -328,93 +493,374 @@ fn render_playlist_card(
         .clone()
         .or_else(|| playlist.track_count.clone())
         .unwrap_or_else(|| "Playlist".to_owned());
+    render_shelf_card(
+        SharedString::from(format!("{id_prefix}_pl_{idx}")),
+        thumb,
+        playlist.title.clone(),
+        subtitle,
+        false,
+        p,
+        move |this, _, cx| this.open_playlist(browse_id.clone(), cx),
+        cx,
+    )
+    .into_any_element()
+}
 
+fn render_artist_shelf_card(
+    idx: usize,
+    artist: &ArtistSummary,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> AnyElement {
+    let browse_id = artist.browse_id.clone();
+    let thumb = artist.thumbnails.first().map(|t| t.url.as_str());
+    let subtitle = artist
+        .subscribers
+        .clone()
+        .unwrap_or_else(|| "Artist".to_owned());
+    render_shelf_card(
+        SharedString::from(format!("artist_card_{idx}")),
+        thumb,
+        artist.name.clone(),
+        subtitle,
+        true,
+        p,
+        move |this, _, cx| this.open_artist(browse_id.clone(), cx),
+        cx,
+    )
+    .into_any_element()
+}
+
+fn render_carousel_shelf(
+    app: &PineappleApp,
+    shelf_key: &str,
+    strapline: Option<&str>,
+    title: impl Into<SharedString>,
+    cards: Vec<AnyElement>,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Div {
+    const PAGE_SIZE: usize = 5;
+    let total = cards.len();
+    let offset = app
+        .shelf_offsets
+        .get(shelf_key)
+        .copied()
+        .unwrap_or(0)
+        .min(total.saturating_sub(PAGE_SIZE));
+    let can_prev = offset > 0;
+    let can_next = offset + PAGE_SIZE < total;
+
+    let key_prev = shelf_key.to_owned();
+    let key_next = shelf_key.to_owned();
+    let controls = if total > PAGE_SIZE {
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(carousel_arrow_btn(
+                    SharedString::from(format!("shelf_prev_{shelf_key}")),
+                    MaterialIcon::ChevronLeft,
+                    can_prev,
+                    p,
+                    move |this, _, cx| {
+                        this.page_shelf(key_prev.clone(), -(PAGE_SIZE as isize), total, PAGE_SIZE, cx)
+                    },
+                    cx,
+                ))
+                .child(carousel_arrow_btn(
+                    SharedString::from(format!("shelf_next_{shelf_key}")),
+                    MaterialIcon::ChevronRight,
+                    can_next,
+                    p,
+                    move |this, _, cx| {
+                        this.page_shelf(key_next.clone(), PAGE_SIZE as isize, total, PAGE_SIZE, cx)
+                    },
+                    cx,
+                ))
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    let visible_cards = cards.into_iter().skip(offset).take(PAGE_SIZE);
     div()
-        .id(SharedString::from(format!("{id_prefix}_pl_{idx}")))
-        .w(px(164.))
-        .p_3()
-        .rounded_lg()
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.border)
         .flex()
         .flex_col()
-        .gap_2()
-        .cursor(CursorStyle::PointingHand)
-        .hover(move |s| s.bg(p.surface_hover))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_playlist(browse_id.clone(), cx);
-        }))
-        .child(artwork(thumb, 138.0, p))
+        .gap_3()
+        .child(shelf_header(strapline, title, controls, p))
         .child(
             div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .truncate()
-                .child(SharedString::from(playlist.title.clone())),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_muted)
-                .truncate()
-                .child(SharedString::from(subtitle)),
+                .flex()
+                .flex_row()
+                .gap_3()
+                .overflow_hidden()
+                .children(visible_cards),
         )
 }
 
+/// Top `64px` YouTube Music header spanning above the sidebar and main workspace.
+pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
+    let p = app.palette;
+    let is_authed = app.ytm.as_ref().is_some_and(|y| y.is_authenticated());
+    let brand_w = if app.sidebar_collapsed { 156.0 } else { 240.0 };
+
+    div()
+        .h(px(64.))
+        .flex_shrink_0()
+        .bg(p.bg)
+        .border_b_1()
+        .border_color(p.border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .w(px(brand_w))
+                .flex_shrink_0()
+                .px_4()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(ghost_icon_btn(
+                    "topbar_menu",
+                    MaterialIcon::Menu,
+                    22.0,
+                    38.0,
+                    false,
+                    p,
+                    |this, _, cx| this.toggle_sidebar(cx),
+                    cx,
+                ))
+                .child(
+                    div()
+                        .id("topbar_brand")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .cursor(CursorStyle::PointingHand)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.select_nav_tab(NavTab::Home, cx);
+                        }))
+                        .child(
+                            div()
+                                .size(px(28.))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(material_icon(MaterialIcon::Play, 16.0, rgb(0xffffff))),
+                        )
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child("Music"),
+                        ),
+                ),
+        )
+        .child(
+            div().flex_1().px_6().flex().flex_row().items_center().child(
+                div()
+                    .w_full()
+                    .max_w(px(480.))
+                    .h(px(40.))
+                    .px_3p5()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .id("topbar_search_icon")
+                            .cursor(CursorStyle::PointingHand)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let query = this.search_input.read(cx).text().to_owned();
+                                this.submit_search(query, cx);
+                            }))
+                            .child(material_icon(
+                                if app.is_searching {
+                                    MaterialIcon::Refresh
+                                } else {
+                                    MaterialIcon::Search
+                                },
+                                18.0,
+                                p.text_muted,
+                            )),
+                    )
+                    .child(div().flex_1().min_w_0().child(app.search_input.clone())),
+            ),
+        )
+        .child(
+            div()
+                .px_5()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(ghost_icon_btn(
+                    "topbar_refresh",
+                    MaterialIcon::Refresh,
+                    20.0,
+                    36.0,
+                    false,
+                    p,
+                    |this, _, cx| {
+                        this.load_home();
+                        this.load_explore();
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(ghost_icon_btn(
+                    "topbar_theme",
+                    MaterialIcon::Palette,
+                    20.0,
+                    36.0,
+                    false,
+                    p,
+                    |this, _, cx| this.cycle_theme(cx),
+                    cx,
+                ))
+                .child(ghost_icon_btn(
+                    "topbar_mini",
+                    MaterialIcon::MiniPlayer,
+                    20.0,
+                    36.0,
+                    false,
+                    p,
+                    |this, window, cx| this.toggle_mini_mode(window, cx),
+                    cx,
+                ))
+                .child(pill_btn(
+                    "topbar_account",
+                    Some(MaterialIcon::Person),
+                    Some(SharedString::from(if is_authed {
+                        "Signed in"
+                    } else {
+                        "Sign in"
+                    })),
+                    !is_authed,
+                    false,
+                    p,
+                    |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
+                    cx,
+                )),
+        )
+}
+
+fn render_sidebar_row(
+    tab: NavTab,
+    active: bool,
+    collapsed: bool,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> AnyElement {
+    let icon_color = if active { p.text } else { p.text_muted };
+
+    if collapsed {
+        return div()
+            .id(SharedString::from(format!("nav_{}", tab.id_key())))
+            .w(px(60.))
+            .py_2p5()
+            .rounded_lg()
+            .bg(if active { p.surface_active } else { p.sidebar })
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| if active { s } else { s.bg(p.surface) })
+            .on_click(cx.listener(move |this, _, _, cx| this.select_nav_tab(tab, cx)))
+            .child(material_icon(tab.icon(active), 20.0, icon_color))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if active { p.text } else { p.text_muted })
+                    .child(tab.short_label()),
+            )
+            .into_any_element();
+    }
+
+    div()
+        .id(SharedString::from(format!("nav_{}", tab.id_key())))
+        .h(px(44.))
+        .px_3()
+        .rounded_lg()
+        .bg(if active { p.surface_active } else { p.sidebar })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_4()
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| if active { s } else { s.bg(p.surface) })
+        .on_click(cx.listener(move |this, _, _, cx| this.select_nav_tab(tab, cx)))
+        .child(material_icon(tab.icon(active), 20.0, icon_color))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if active { p.text } else { p.text_muted })
+                .child(tab.label()),
+        )
+        .into_any_element()
+}
+
+/// Collapsible YouTube Music sidebar (`240px` expanded or `72px` mini icon rail).
 pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
+    let collapsed = app.sidebar_collapsed;
     let enabled_plugins = app
         .plugins_state
         .iter()
         .filter(|(_, enabled)| *enabled)
         .count();
 
-    let mut nav_list = div().flex().flex_col().gap_1();
-    for tab in NavTab::ALL {
-        let active = app.nav_tab == tab && app.detail_page.is_none();
-        let icon_color = if active { p.accent } else { p.text_muted };
-        nav_list = nav_list.child(
-            div()
-                .id(SharedString::from(format!("nav_{}", tab.id_key())))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(if active { p.accent_soft } else { p.sidebar })
-                .border_1()
-                .border_color(if active { p.accent } else { p.sidebar })
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2p5()
-                .cursor(CursorStyle::PointingHand)
-                .hover(move |s| if active { s } else { s.bg(p.surface) })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_nav_tab(tab, cx);
-                }))
-                .child(material_icon(tab.icon(active), 18.0, icon_color))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(if active {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(if active { p.text } else { p.text_muted })
-                        .child(tab.label()),
-                ),
-        );
+    let mut primary_list = div().flex().flex_col().gap_0p5();
+    if collapsed {
+        primary_list = primary_list.items_center();
+    }
+    for tab in NavTab::PRIMARY {
+        let active = !app.now_playing_open && app.detail_page.is_none() && app.nav_tab == tab;
+        primary_list = primary_list.child(render_sidebar_row(tab, active, collapsed, p, cx));
+    }
+
+    let mut util_list = div().flex().flex_col().gap_0p5();
+    if collapsed {
+        util_list = util_list.items_center();
+    }
+    for tab in NavTab::UTILITIES {
+        let active = !app.now_playing_open && app.detail_page.is_none() && app.nav_tab == tab;
+        util_list = util_list.child(render_sidebar_row(tab, active, collapsed, p, cx));
     }
 
     div()
-        .w(px(230.))
+        .w(px(if collapsed { 72.0 } else { 240.0 }))
         .flex_shrink_0()
         .h_full()
         .bg(p.sidebar)
         .border_r_1()
         .border_color(p.border)
-        .p_4()
+        .px(px(if collapsed { 6.0 } else { 12.0 }))
+        .py_3()
         .flex()
         .flex_col()
         .justify_between()
@@ -422,143 +868,70 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
             div()
                 .flex()
                 .flex_col()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .size(px(32.))
-                                .rounded_md()
-                                .bg(p.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(material_icon(MaterialIcon::MusicNote, 20.0, p.bg)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .child("Pineapple Music"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_muted)
-                                        .child("Native GPUI Client"),
-                                ),
-                        ),
-                )
-                .child(nav_list),
+                .child(primary_list)
+                .child(div().my_3().h(px(1.)).bg(p.border))
+                .child(util_list),
         )
-        .child(
-            div()
-                .p_3()
-                .rounded_md()
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border)
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(if app.ytm.is_some() {
-                            p.success
-                        } else if app.ytm_connecting {
-                            p.text_muted
-                        } else {
-                            p.danger
-                        })
-                        .child(if app.ytm_connecting {
-                            "InnerTube: Connecting..."
-                        } else if app.ytm.as_ref().is_some_and(|y| y.is_authenticated()) {
-                            "InnerTube: Signed In"
-                        } else if app.ytm.is_some() {
-                            "InnerTube: Anonymous"
-                        } else {
-                            "InnerTube: Offline"
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(format!(
-                            "Queue: {} • Plugins: {enabled_plugins}/{}",
-                            app.queue.tracks().len(),
-                            app.plugins_state.len()
-                        )),
-                ),
-        )
-}
-
-pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
-    let p = app.palette;
-
-    div()
-        .px_5()
-        .py_3()
-        .border_b_1()
-        .border_color(p.border)
-        .bg(p.sidebar)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .child(div().flex_1().max_w(px(520.)).child(app.search_input.clone()))
-        .child(icon_pill(
-            "topbar_search",
-            MaterialIcon::Search,
-            if app.is_searching { "Searching..." } else { "Search" },
-            true,
-            p,
-            |this, _, cx| {
-                let query = this.search_input.read(cx).text().to_owned();
-                this.submit_search(query, cx);
-            },
-            cx,
-        ))
-        .child(div().flex_1())
-        .child(icon_button(
-            "topbar_refresh",
-            MaterialIcon::Refresh,
-            false,
-            p,
-            |this, _, cx| {
-                this.load_home();
-                this.load_explore();
-                cx.notify();
-            },
-            cx,
-        ))
-        .child(icon_pill(
-            "topbar_theme",
-            MaterialIcon::Palette,
-            p.name,
-            false,
-            p,
-            |this, _, cx| this.cycle_theme(cx),
-            cx,
-        ))
-        .child(icon_button(
-            "topbar_mini",
-            MaterialIcon::MiniPlayer,
-            false,
-            p,
-            |this, window, cx| this.toggle_mini_mode(window, cx),
-            cx,
-        ))
+        .when(!collapsed, |el| {
+            let is_authed = app.ytm.as_ref().is_some_and(|y| y.is_authenticated());
+            el.child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(!is_authed, |box_el| {
+                        box_el
+                            .child(pill_btn(
+                                "sidebar_signin",
+                                None,
+                                Some("Sign in".into()),
+                                false,
+                                false,
+                                p,
+                                |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("Sign in to sync your library, mixes, and recommendations."),
+                            )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if app.ytm.is_some() {
+                                p.success
+                            } else if app.ytm_connecting {
+                                p.text_muted
+                            } else {
+                                p.danger
+                            })
+                            .child(if app.ytm_connecting {
+                                "InnerTube: Connecting..."
+                            } else if is_authed {
+                                "InnerTube: Signed in"
+                            } else if app.ytm.is_some() {
+                                "InnerTube: Ready"
+                            } else {
+                                "InnerTube: Offline"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "Queue: {} • Plugins: {enabled_plugins}/{}",
+                                app.queue.tracks().len(),
+                                app.plugins_state.len()
+                            )),
+                    ),
+            )
+        })
 }
 
 pub fn render_main_content(
@@ -566,6 +939,11 @@ pub fn render_main_content(
     cx: &mut Context<PineappleApp>,
 ) -> impl IntoElement {
     let p = app.palette;
+
+    if app.now_playing_open {
+        return render_now_playing_page(app, cx).into_any_element();
+    }
+
     let body = if let Some(detail) = &app.detail_page {
         render_detail_page(app, detail, cx).into_any_element()
     } else {
@@ -586,21 +964,22 @@ pub fn render_main_content(
         .flex_1()
         .min_h_0()
         .overflow_scroll()
-        .p_6()
+        .px_8()
+        .py_6()
         .bg(p.bg)
         .child(body)
+        .into_any_element()
 }
 
 fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
     let current_id = app.queue.current_track().map(|t| t.video_id.clone());
 
-    let mut topics_row = div().flex().flex_row().flex_wrap().gap_2();
+    let mut chips_row = div().flex().flex_row().flex_wrap().gap_2p5();
     for (i, &topic) in QUICK_SEARCH_TOPICS.iter().enumerate() {
-        topics_row = topics_row.child(pill_button(
+        chips_row = chips_row.child(chip_pill(
             SharedString::from(format!("quick_topic_{i}")),
             topic,
-            false,
             p,
             move |this, _, cx| {
                 this.search_input
@@ -611,73 +990,120 @@ fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl 
         ));
     }
 
-    let mut root = div().flex().flex_col().gap_6().child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_heading("Quick Discovery", p))
-            .child(topics_row),
-    );
+    let mut root = div().flex().flex_col().gap_8().child(chips_row);
 
     if app.is_loading_feed && app.home_sections.is_empty() {
         return root.child(
             div()
                 .text_sm()
                 .text_color(p.text_muted)
-                .child("Loading YouTube Music Home shelves..."),
+                .child("Loading YouTube Music Home feed..."),
         );
     }
 
     if app.home_sections.is_empty() {
         return root.child(
             div()
-                .p_5()
+                .p_6()
                 .rounded_lg()
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border)
                 .text_sm()
                 .text_color(p.text_muted)
-                .child("Use Search above or pick a Quick Discovery topic, or open Explore for Charts & New Releases."),
+                .child("Pick a mood chip above, use Search (Ctrl+F), or open Explore for charts and new releases."),
         );
     }
 
     for (sec_idx, section) in app.home_sections.iter().enumerate() {
-        let mut sec_div = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_heading(section.title.clone(), p));
-
         if !section.tracks.is_empty() {
-            let mut list = div().flex().flex_col().gap_1p5();
-            for (i, track) in section.tracks.iter().take(8).enumerate() {
-                list = list.child(render_track_row(
-                    &format!("home_{sec_idx}"),
-                    i,
-                    track,
-                    current_id.as_deref() == Some(track.video_id.as_str()),
-                    app.downloading_ids.contains(&track.video_id),
-                    p,
-                    cx,
-                ));
-            }
-            sec_div = sec_div.child(list);
+            let play_all_tracks = section.tracks.clone();
+            let header_cta = pill_btn(
+                SharedString::from(format!("home_play_all_{sec_idx}")),
+                None,
+                Some("Play all".into()),
+                false,
+                false,
+                p,
+                move |this, _, cx| this.play_track_list(play_all_tracks.clone(), 0, cx),
+                cx,
+            )
+            .into_any_element();
+
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(shelf_header(
+                        Some("Start radio based on a song"),
+                        section.title.clone(),
+                        Some(header_cta),
+                        p,
+                    ))
+                    .child(render_track_grid(
+                        &format!("home_{sec_idx}"),
+                        &section.tracks,
+                        current_id.as_deref(),
+                        app,
+                        p,
+                        cx,
+                    )),
+            );
         }
+
         if !section.albums.is_empty() || !section.playlists.is_empty() {
-            let mut cards = div().flex().flex_row().flex_wrap().gap_3();
-            for (i, alb) in section.albums.iter().take(6).enumerate() {
-                cards = cards.child(render_album_card(&format!("home_{sec_idx}"), i, alb, p, cx));
+            let mut cards: Vec<AnyElement> = Vec::new();
+            for (i, alb) in section.albums.iter().enumerate() {
+                cards.push(render_album_shelf_card(&format!("home_{sec_idx}"), i, alb, p, cx));
             }
-            for (i, pl) in section.playlists.iter().take(6).enumerate() {
-                cards = cards.child(render_playlist_card(&format!("home_{sec_idx}"), i, pl, p, cx));
+            for (i, pl) in section.playlists.iter().enumerate() {
+                cards.push(render_playlist_shelf_card(&format!("home_{sec_idx}"), i, pl, p, cx));
             }
-            sec_div = sec_div.child(cards);
+            root = root.child(render_carousel_shelf(
+                app,
+                &format!("home_shelf_{sec_idx}"),
+                None,
+                section.title.clone(),
+                cards,
+                p,
+                cx,
+            ));
         }
-        root = root.child(sec_div);
     }
+
     root
+}
+
+fn render_explore_shortcut(
+    id: impl Into<ElementId>,
+    icon: MaterialIcon,
+    label: impl Into<SharedString>,
+    p: ThemePalette,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(96.))
+        .p_4()
+        .rounded_lg()
+        .bg(p.surface)
+        .flex()
+        .flex_col()
+        .justify_between()
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| s.bg(p.surface_hover))
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .child(material_icon(icon, 24.0, p.text_muted))
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(p.text)
+                .child(label.into()),
+        )
 }
 
 fn render_explore_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
@@ -691,89 +1117,159 @@ fn render_explore_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
             .child("Loading Explore charts and new releases...");
     };
 
-    let mut root = div().flex().flex_col().gap_6();
+    let play_top_songs = explore.top_songs.clone();
+    let shortcuts = div()
+        .flex()
+        .flex_row()
+        .gap_4()
+        .child(render_explore_shortcut(
+            "exp_sc_new",
+            MaterialIcon::NewReleases,
+            "New releases",
+            p,
+            |this, _, cx| {
+                this.search_input
+                    .update(cx, |input, cx| input.set_text("New music releases", cx));
+                this.submit_search("New music releases".to_owned(), cx);
+            },
+            cx,
+        ))
+        .child(render_explore_shortcut(
+            "exp_sc_charts",
+            MaterialIcon::TrendingUp,
+            "Charts",
+            p,
+            move |this, _, cx| {
+                if !play_top_songs.is_empty() {
+                    this.play_track_list(play_top_songs.clone(), 0, cx);
+                }
+            },
+            cx,
+        ))
+        .child(render_explore_shortcut(
+            "exp_sc_moods",
+            MaterialIcon::Mood,
+            "Moods & genres",
+            p,
+            |this, _, cx| {
+                this.search_input
+                    .update(cx, |input, cx| input.set_text("Chill hits", cx));
+                this.submit_search("Chill hits".to_owned(), cx);
+            },
+            cx,
+        ))
+        .child(render_explore_shortcut(
+            "exp_sc_offline",
+            MaterialIcon::LibraryMusic,
+            "Offline cache",
+            p,
+            |this, _, cx| this.select_nav_tab(NavTab::Downloads, cx),
+            cx,
+        ));
+
+    let mut root = div().flex().flex_col().gap_8().child(shortcuts);
+
+    if !explore.new_releases.is_empty() {
+        let cards: Vec<AnyElement> = explore
+            .new_releases
+            .iter()
+            .enumerate()
+            .map(|(i, alb)| render_album_shelf_card("explore", i, alb, p, cx))
+            .collect();
+        root = root.child(render_carousel_shelf(
+            app,
+            "explore_new_releases",
+            None,
+            "New albums & singles",
+            cards,
+            p,
+            cx,
+        ));
+    }
 
     if !explore.top_songs.is_empty() {
         let top_songs = explore.top_songs.clone();
-        let mut list = div().flex().flex_col().gap_1p5();
-        for (i, track) in explore.top_songs.iter().enumerate() {
-            list = list.child(render_track_row(
-                "explore",
-                i,
-                track,
-                current_id.as_deref() == Some(track.video_id.as_str()),
-                app.downloading_ids.contains(&track.video_id),
-                p,
-                cx,
-            ));
-        }
-        root = root.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(section_heading("Top Songs", p))
-                        .child(icon_pill(
-                            "explore_play_all",
-                            MaterialIcon::Play,
-                            "Play All",
-                            true,
-                            p,
-                            move |this, _, cx| {
-                                this.play_track_list(top_songs.clone(), 0, cx);
-                            },
-                            cx,
-                        )),
-                )
-                .child(list),
-        );
-    }
+        let play_all = pill_btn(
+            "explore_play_all",
+            None,
+            Some("Play all".into()),
+            false,
+            false,
+            p,
+            move |this, _, cx| this.play_track_list(top_songs.clone(), 0, cx),
+            cx,
+        )
+        .into_any_element();
 
-    if !explore.new_releases.is_empty() {
-        let mut cards = div().flex().flex_row().flex_wrap().gap_3();
-        for (i, alb) in explore.new_releases.iter().enumerate() {
-            cards = cards.child(render_album_card("explore", i, alb, p, cx));
-        }
         root = root.child(
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(section_heading("New Releases", p))
-                .child(cards),
+                .gap_4()
+                .child(shelf_header(None, "Top songs", Some(play_all), p))
+                .child(render_track_grid(
+                    "explore",
+                    &explore.top_songs,
+                    current_id.as_deref(),
+                    app,
+                    p,
+                    cx,
+                )),
         );
     }
 
     if !explore.moods_and_genres.is_empty() {
-        let mut moods = div().flex().flex_row().flex_wrap().gap_2();
-        for (i, mood) in explore.moods_and_genres.iter().enumerate() {
-            let query = mood.clone();
-            moods = moods.child(pill_button(
-                SharedString::from(format!("mood_{i}")),
-                mood.clone(),
-                false,
-                p,
-                move |this, _, cx| {
-                    this.search_input
-                        .update(cx, |inp, cx| inp.set_text(query.clone(), cx));
-                    this.submit_search(query.clone(), cx);
-                },
-                cx,
-            ));
+        let mut mood_rows = div().flex().flex_col().gap_2p5();
+        for (row_idx, chunk) in explore.moods_and_genres.chunks(4).enumerate() {
+            let mut row = div().flex().flex_row().gap_3();
+            for (col_idx, mood) in chunk.iter().enumerate() {
+                let i = row_idx * 4 + col_idx;
+                let query = mood.clone();
+                let stripe = rgb(MOOD_ACCENTS[i % MOOD_ACCENTS.len()]);
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("mood_{i}")))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(48.))
+                        .rounded_md()
+                        .bg(p.surface)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .cursor(CursorStyle::PointingHand)
+                        .hover(move |s| s.bg(p.surface_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.search_input
+                                .update(cx, |input, cx| input.set_text(query.clone(), cx));
+                            this.submit_search(query.clone(), cx);
+                        }))
+                        .child(div().w(px(6.)).h_full().bg(stripe))
+                        .child(
+                            div()
+                                .px_3p5()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .truncate()
+                                .child(SharedString::from(mood.clone())),
+                        ),
+                );
+            }
+            for _ in chunk.len()..4 {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            mood_rows = mood_rows.child(row);
         }
+
         root = root.child(
             div()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(section_heading("Moods & Genres", p))
-                .child(moods),
+                .gap_4()
+                .child(shelf_header(None, "Moods & genres", None, p))
+                .child(mood_rows),
         );
     }
 
@@ -795,125 +1291,113 @@ fn render_search_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
         return div()
             .text_sm()
             .text_color(p.text_muted)
-            .child("Type a query in the search bar and press Enter (Ctrl+F).");
+            .child("Type in the search bar above and press Enter (Ctrl+F).");
     };
 
     let mut root = div()
         .flex()
         .flex_col()
-        .gap_6()
-        .child(section_heading(format!("Results for \"{}\"", res.query), p));
+        .gap_8()
+        .child(shelf_header(
+            Some("Search results"),
+            res.query.clone(),
+            None,
+            p,
+        ));
 
     if !res.songs.is_empty() {
-        let mut songs_div = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_heading("Songs", p));
+        let play_songs = res.songs.clone();
+        let play_all = pill_btn(
+            "search_play_all",
+            None,
+            Some("Play all".into()),
+            false,
+            false,
+            p,
+            move |this, _, cx| this.play_track_list(play_songs.clone(), 0, cx),
+            cx,
+        )
+        .into_any_element();
+
+        let mut list = div().flex().flex_col().gap_1();
         for (i, track) in res.songs.iter().enumerate() {
-            songs_div = songs_div.child(render_track_row(
+            list = list.child(render_compact_track_row(
                 "search",
                 i,
                 track,
                 current_id.as_deref() == Some(track.video_id.as_str()),
                 app.downloading_ids.contains(&track.video_id),
+                true,
                 p,
                 cx,
             ));
         }
-        root = root.child(songs_div);
+
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(shelf_header(None, "Songs", Some(play_all), p))
+                .child(list),
+        );
     }
 
     if !res.albums.is_empty() {
-        let mut cards = div().flex().flex_row().flex_wrap().gap_3();
-        for (i, alb) in res.albums.iter().enumerate() {
-            cards = cards.child(render_album_card("search", i, alb, p, cx));
-        }
-        root = root.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(section_heading("Albums", p))
-                .child(cards),
-        );
+        let cards: Vec<AnyElement> = res
+            .albums
+            .iter()
+            .enumerate()
+            .map(|(i, alb)| render_album_shelf_card("search", i, alb, p, cx))
+            .collect();
+        root = root.child(render_carousel_shelf(
+            app,
+            "search_albums",
+            None,
+            "Albums",
+            cards,
+            p,
+            cx,
+        ));
     }
 
     if !res.artists.is_empty() {
-        let mut cards = div().flex().flex_row().flex_wrap().gap_3();
-        for (i, artist) in res.artists.iter().enumerate() {
-            cards = cards.child(render_artist_card(i, artist, p, cx));
-        }
-        root = root.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(section_heading("Artists", p))
-                .child(cards),
-        );
+        let cards: Vec<AnyElement> = res
+            .artists
+            .iter()
+            .enumerate()
+            .map(|(i, artist)| render_artist_shelf_card(i, artist, p, cx))
+            .collect();
+        root = root.child(render_carousel_shelf(
+            app,
+            "search_artists",
+            None,
+            "Artists",
+            cards,
+            p,
+            cx,
+        ));
     }
 
     if !res.playlists.is_empty() {
-        let mut cards = div().flex().flex_row().flex_wrap().gap_3();
-        for (i, pl) in res.playlists.iter().enumerate() {
-            cards = cards.child(render_playlist_card("search", i, pl, p, cx));
-        }
-        root = root.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(section_heading("Playlists", p))
-                .child(cards),
-        );
+        let cards: Vec<AnyElement> = res
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(i, pl)| render_playlist_shelf_card("search", i, pl, p, cx))
+            .collect();
+        root = root.child(render_carousel_shelf(
+            app,
+            "search_playlists",
+            None,
+            "Community playlists",
+            cards,
+            p,
+            cx,
+        ));
     }
 
     root
-}
-
-fn render_artist_card(
-    idx: usize,
-    artist: &ArtistSummary,
-    p: ThemePalette,
-    cx: &mut Context<PineappleApp>,
-) -> impl IntoElement {
-    let browse_id = artist.browse_id.clone();
-    let thumb = artist.thumbnails.first().map(|t| t.url.as_str());
-
-    div()
-        .id(SharedString::from(format!("artist_card_{idx}")))
-        .w(px(164.))
-        .p_3()
-        .rounded_lg()
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.border)
-        .flex()
-        .flex_col()
-        .gap_2()
-        .cursor(CursorStyle::PointingHand)
-        .hover(move |s| s.bg(p.surface_hover))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_artist(browse_id.clone(), cx);
-        }))
-        .child(artwork(thumb, 138.0, p))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .truncate()
-                .child(SharedString::from(artist.name.clone())),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_muted)
-                .truncate()
-                .child(SharedString::from(
-                    artist.subscribers.clone().unwrap_or_else(|| "Artist".to_owned()),
-                )),
-        )
 }
 
 fn render_detail_page(
@@ -924,14 +1408,16 @@ fn render_detail_page(
     let p = app.palette;
     let current_id = app.queue.current_track().map(|t| t.video_id.clone());
 
-    let (title, subtitle, thumb, tracks) = match detail {
+    let (kind_label, title, subtitle, thumb, tracks) = match detail {
         DetailPage::Album(a) => (
+            "Album",
             a.summary.title.clone(),
             a.summary.artist.clone().unwrap_or_else(|| "Album".to_owned()),
             a.summary.thumbnails.first().map(|t| t.url.as_str()),
             a.tracks.clone(),
         ),
         DetailPage::Artist(a) => (
+            "Artist",
             a.summary.name.clone(),
             a.summary
                 .subscribers
@@ -941,6 +1427,7 @@ fn render_detail_page(
             a.top_songs.clone(),
         ),
         DetailPage::Playlist(pl) => (
+            "Playlist",
             pl.summary.title.clone(),
             pl.summary
                 .author
@@ -952,14 +1439,15 @@ fn render_detail_page(
     };
 
     let play_all_tracks = tracks.clone();
-    let mut track_list = div().flex().flex_col().gap_1p5();
+    let mut track_list = div().flex().flex_col().gap_1();
     for (i, track) in tracks.iter().enumerate() {
-        track_list = track_list.child(render_track_row(
+        track_list = track_list.child(render_compact_track_row(
             "detail",
             i,
             track,
             current_id.as_deref() == Some(track.video_id.as_str()),
             app.downloading_ids.contains(&track.video_id),
+            true,
             p,
             cx,
         ));
@@ -968,124 +1456,103 @@ fn render_detail_page(
     div()
         .flex()
         .flex_col()
-        .gap_5()
+        .gap_6()
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(icon_pill(
-                    "detail_back",
-                    MaterialIcon::Back,
-                    "Back",
-                    false,
-                    p,
-                    |this, _, cx| {
-                        this.detail_page = None;
-                        cx.notify();
-                    },
-                    cx,
-                )),
+            div().flex().flex_row().items_center().child(pill_btn(
+                "detail_back",
+                Some(MaterialIcon::Back),
+                Some("Back".into()),
+                false,
+                false,
+                p,
+                |this, _, cx| {
+                    this.detail_page = None;
+                    cx.notify();
+                },
+                cx,
+            )),
         )
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_4()
-                .child(artwork(thumb, 112.0, p))
+                .gap_6()
+                .child(artwork(
+                    thumb,
+                    160.0,
+                    if matches!(detail, DetailPage::Artist(_)) {
+                        80.0
+                    } else {
+                        8.0
+                    },
+                    p,
+                ))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(section_heading(title, p))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child(kind_label),
+                        )
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child(title),
+                        )
                         .child(div().text_sm().text_color(p.text_muted).child(subtitle))
-                        .child(icon_pill(
-                            "detail_play_all",
-                            MaterialIcon::Play,
-                            "Play All",
-                            true,
-                            p,
-                            move |this, _, cx| {
-                                this.play_track_list(play_all_tracks.clone(), 0, cx);
-                            },
-                            cx,
-                        )),
+                        .child(
+                            div()
+                                .mt_1()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(pill_btn(
+                                    "detail_play_all",
+                                    Some(MaterialIcon::Play),
+                                    Some("Play all".into()),
+                                    true,
+                                    false,
+                                    p,
+                                    move |this, _, cx| {
+                                        this.play_track_list(play_all_tracks.clone(), 0, cx);
+                                    },
+                                    cx,
+                                )),
+                        ),
                 ),
         )
         .child(track_list)
 }
 
-fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
-    let p = app.palette;
+fn render_queue_items_list(app: &PineappleApp, p: ThemePalette, cx: &mut Context<PineappleApp>) -> Div {
     let tracks = app.queue.tracks();
     let cur = app.queue.current_index();
-
-    let mut root = div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_heading(format!("Playback Queue ({})", tracks.len()), p))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(icon_pill(
-                            "queue_fill_radio",
-                            MaterialIcon::Radio,
-                            "Fill Radio",
-                            true,
-                            p,
-                            |this, _, cx| this.fill_radio_from_current(cx),
-                            cx,
-                        ))
-                        .child(icon_pill(
-                            "queue_clear",
-                            MaterialIcon::Delete,
-                            "Clear",
-                            false,
-                            p,
-                            |this, _, cx| {
-                                this.clear_queue(cx);
-                            },
-                            cx,
-                        )),
-                ),
-        );
-
-    if tracks.is_empty() {
-        return root.child(
-            div()
-                .text_sm()
-                .text_color(p.text_muted)
-                .child("Queue is empty. Play or enqueue any track from Home, Explore, or Search."),
-        );
-    }
+    let mut list = div().flex().flex_col().gap_1();
 
     for (i, track) in tracks.iter().enumerate() {
         let is_active = cur == Some(i);
-        root = root.child(
+        list = list.child(
             div()
                 .id(SharedString::from(format!("q_item_{i}")))
-                .px_3()
-                .py_2()
+                .px_2p5()
+                .py_1p5()
                 .rounded_md()
-                .bg(if is_active { p.accent_soft } else { p.surface })
-                .border_1()
-                .border_color(if is_active { p.accent } else { p.border })
+                .bg(if is_active { p.surface_active } else { p.bg })
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_3()
+                .hover(move |s| if is_active { s } else { s.bg(p.surface_hover) })
                 .child(
                     div()
                         .id(SharedString::from(format!("q_jump_{i}")))
@@ -1099,14 +1566,12 @@ fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.jump_queue(i, cx);
                         }))
-                        .child(
-                            div()
-                                .w(px(24.))
-                                .text_xs()
-                                .text_color(if is_active { p.accent } else { p.text_muted })
-                                .child(format!("{}", i + 1)),
-                        )
-                        .child(artwork(track.best_thumbnail().map(|t| t.url.as_str()), 36.0, p))
+                        .child(artwork(
+                            track.best_thumbnail().map(|t| t.url.as_str()),
+                            40.0,
+                            4.0,
+                            p,
+                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -1117,6 +1582,7 @@ fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                                     div()
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(if is_active { p.accent } else { p.text })
                                         .truncate()
                                         .child(SharedString::from(track.title.clone())),
                                 )
@@ -1129,9 +1595,11 @@ fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                                 ),
                         ),
                 )
-                .child(icon_button(
+                .child(ghost_icon_btn(
                     SharedString::from(format!("q_rem_{i}")),
                     MaterialIcon::Delete,
+                    18.0,
+                    30.0,
                     false,
                     p,
                     move |this, _, cx| {
@@ -1143,40 +1611,22 @@ fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
         );
     }
 
-    root
+    list
 }
 
-fn render_lyrics_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
-    let p = app.palette;
+fn render_lyrics_lines_body(
+    app: &PineappleApp,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Div {
     let Some((_, lyrics)) = &app.lyrics else {
-        return div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_heading("Lyrics", p))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(p.text_muted)
-                    .child("Play a track with the Synced Lyrics plugin enabled to view time-synced or plain lyrics."),
-            );
+        return div().py_4().text_sm().text_color(p.text_muted).child(
+            "Play a track with the Synced Lyrics plugin enabled to view time-synced or plain lyrics.",
+        );
     };
 
     let active_idx = lyrics.active_line_at(app.snapshot.position);
-    let mut root = div().flex().flex_col().gap_3().child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(section_heading("Lyrics", p))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(SharedString::from(format!("Source: {}", lyrics.source))),
-            ),
-    );
+    let mut body = div().flex().flex_col().gap_1p5();
 
     if lyrics.is_synced && !lyrics.lines.is_empty() {
         for (i, line) in lyrics.lines.iter().enumerate() {
@@ -1187,13 +1637,13 @@ fn render_lyrics_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
             } else {
                 line.text.clone()
             };
-            root = root.child(
+            body = body.child(
                 div()
                     .id(SharedString::from(format!("lyric_line_{i}")))
                     .px_3()
                     .py_1p5()
                     .rounded_md()
-                    .bg(if is_active { p.accent_soft } else { p.bg })
+                    .bg(if is_active { p.surface_active } else { p.bg })
                     .cursor(CursorStyle::PointingHand)
                     .hover(move |s| s.bg(p.surface))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1208,16 +1658,16 @@ fn render_lyrics_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
                             } else {
                                 gpui::FontWeight::NORMAL
                             })
-                            .text_color(if is_active { p.accent } else { p.text_muted })
+                            .text_color(if is_active { p.text } else { p.text_muted })
                             .child(SharedString::from(text)),
                     ),
             );
         }
-        return root;
+        return body;
     }
 
     if let Some(plain) = &lyrics.plain {
-        return root.child(
+        return body.child(
             div()
                 .p_4()
                 .rounded_lg()
@@ -1230,47 +1680,312 @@ fn render_lyrics_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
         );
     }
 
+    body
+}
+
+fn render_now_playing_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
+    let p = app.palette;
+    let track = app.snapshot.track.as_ref();
+    let title = track
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| "Nothing playing".to_owned());
+    let subtitle = match track {
+        Some(t) => match &t.album {
+            Some(alb) => format!("{} • {}", t.artists_display(), alb.title),
+            None => t.artists_display(),
+        },
+        None => "Select any track to start playing".to_owned(),
+    };
+    let thumb = track.and_then(|t| t.best_thumbnail().map(|th| th.url.as_str()));
+    let is_up_next = app.watch_tab == WatchTab::UpNext;
+    let right_body = if is_up_next {
+        if app.queue.tracks().is_empty() {
+            div()
+                .py_4()
+                .text_sm()
+                .text_color(p.text_muted)
+                .child("Queue is empty.")
+        } else {
+            render_queue_items_list(app, p, cx)
+        }
+    } else {
+        render_lyrics_lines_body(app, p, cx)
+    };
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .bg(p.bg)
+        .px_8()
+        .py_6()
+        .flex()
+        .flex_row()
+        .gap_8()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_5()
+                .child(artwork(thumb, 320.0, 10.0, p))
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text)
+                                .truncate()
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(p.text_muted)
+                                .truncate()
+                                .child(SharedString::from(subtitle)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_2()
+                        .child(pill_btn(
+                            "watch_radio",
+                            Some(MaterialIcon::Radio),
+                            Some("Play radio".into()),
+                            false,
+                            false,
+                            p,
+                            |this, _, cx| this.fill_radio_from_current(cx),
+                            cx,
+                        ))
+                        .child(pill_btn(
+                            "watch_dl",
+                            Some(MaterialIcon::Download),
+                            Some("Download".into()),
+                            false,
+                            false,
+                            p,
+                            |this, _, cx| this.download_current_track(cx),
+                            cx,
+                        ))
+                        .child(pill_btn(
+                            "watch_eq",
+                            Some(MaterialIcon::Equalizer),
+                            Some("Equalizer".into()),
+                            false,
+                            false,
+                            p,
+                            |this, _, cx| this.select_nav_tab(NavTab::Equalizer, cx),
+                            cx,
+                        ))
+                        .child(pill_btn(
+                            "watch_close",
+                            Some(MaterialIcon::ArrowDropDown),
+                            Some("Minimize".into()),
+                            false,
+                            false,
+                            p,
+                            |this, _, cx| this.toggle_now_playing(cx),
+                            cx,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w(px(440.))
+                .flex_shrink_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_6()
+                                .child(
+                                    div()
+                                        .id("watch_tab_upnext")
+                                        .pb_2p5()
+                                        .border_b_2()
+                                        .border_color(if is_up_next { p.text } else { p.bg })
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(if is_up_next { p.text } else { p.text_muted })
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_watch_tab(WatchTab::UpNext, cx);
+                                        }))
+                                        .child("UP NEXT"),
+                                )
+                                .child(
+                                    div()
+                                        .id("watch_tab_lyrics")
+                                        .pb_2p5()
+                                        .border_b_2()
+                                        .border_color(if !is_up_next { p.text } else { p.bg })
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(if !is_up_next { p.text } else { p.text_muted })
+                                        .cursor(CursorStyle::PointingHand)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_watch_tab(WatchTab::Lyrics, cx);
+                                        }))
+                                        .child("LYRICS"),
+                                ),
+                        )
+                        .when(is_up_next, |el| {
+                            el.child(
+                                div()
+                                    .pb_1p5()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(ghost_icon_btn(
+                                        "watch_clear_q",
+                                        MaterialIcon::Delete,
+                                        17.0,
+                                        28.0,
+                                        false,
+                                        p,
+                                        |this, _, cx| this.clear_queue(cx),
+                                        cx,
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("watch_right_scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .child(right_body),
+                ),
+        )
+}
+
+fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
+    let p = app.palette;
+    let tracks = app.queue.tracks();
+
+    let controls = div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .child(pill_btn(
+            "queue_fill_radio",
+            Some(MaterialIcon::Radio),
+            Some("Fill radio".into()),
+            false,
+            false,
+            p,
+            |this, _, cx| this.fill_radio_from_current(cx),
+            cx,
+        ))
+        .child(pill_btn(
+            "queue_clear",
+            Some(MaterialIcon::Delete),
+            Some("Clear".into()),
+            false,
+            false,
+            p,
+            |this, _, cx| this.clear_queue(cx),
+            cx,
+        ))
+        .into_any_element();
+
+    let mut root = div().flex().flex_col().gap_4().child(shelf_header(
+        None,
+        format!("Playback Queue ({})", tracks.len()),
+        Some(controls),
+        p,
+    ));
+
+    if tracks.is_empty() {
+        return root.child(
+            div()
+                .text_sm()
+                .text_color(p.text_muted)
+                .child("Queue is empty. Play or enqueue any track from Home, Explore, or Search."),
+        );
+    }
+
+    root = root.child(render_queue_items_list(app, p, cx));
     root
+}
+
+fn render_lyrics_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
+    let p = app.palette;
+    let source = app
+        .lyrics
+        .as_ref()
+        .map(|(_, l)| format!("Source: {}", l.source));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(shelf_header(
+            source.as_deref(),
+            "Lyrics",
+            None,
+            p,
+        ))
+        .child(render_lyrics_lines_body(app, p, cx))
 }
 
 fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
     let folder = app.config.resolved_downloads_dir();
+    let rescan = pill_btn(
+        "dl_refresh",
+        Some(MaterialIcon::Refresh),
+        Some("Rescan folder".into()),
+        false,
+        false,
+        p,
+        |this, _, cx| {
+            this.downloads =
+                pm_plugins::list_downloaded_files(&this.config.resolved_downloads_dir());
+            cx.notify();
+        },
+        cx,
+    )
+    .into_any_element();
 
     let mut root = div()
         .flex()
         .flex_col()
         .gap_4()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_heading(
-                    format!("Offline Downloads ({})", app.downloads.len()),
-                    p,
-                ))
-                .child(icon_pill(
-                    "dl_refresh",
-                    MaterialIcon::Refresh,
-                    "Rescan Folder",
-                    false,
-                    p,
-                    |this, _, cx| {
-                        this.downloads =
-                            pm_plugins::list_downloaded_files(&this.config.resolved_downloads_dir());
-                        cx.notify();
-                    },
-                    cx,
-                )),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.text_muted)
-                .child(SharedString::from(format!("Folder: {}", folder.display()))),
-        );
+        .child(shelf_header(
+            Some(&format!("Folder: {}", folder.display())),
+            format!("Offline Downloads ({})", app.downloads.len()),
+            Some(rescan),
+            p,
+        ));
 
     if app.downloads.is_empty() {
         return root.child(
@@ -1303,11 +2018,12 @@ fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                 .justify_between()
                 .gap_3()
                 .child(div().text_sm().truncate().child(SharedString::from(name)))
-                .child(icon_pill(
+                .child(pill_btn(
                     SharedString::from(format!("dl_play_{i}")),
-                    MaterialIcon::Play,
-                    "Play",
+                    Some(MaterialIcon::Play),
+                    Some("Play".into()),
                     true,
+                    false,
                     p,
                     move |this, _, cx| this.play_local_file(play_path.clone(), cx),
                     cx,
@@ -1324,10 +2040,9 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
 
     let mut presets_row = div().flex().flex_row().flex_wrap().gap_2();
     for (idx, preset) in EQ_PRESETS.iter().enumerate() {
-        presets_row = presets_row.child(pill_button(
+        presets_row = presets_row.child(chip_pill(
             SharedString::from(format!("eq_preset_{idx}")),
             preset.name,
-            false,
             p,
             move |this, _, cx| this.apply_eq_preset(idx, cx),
             cx,
@@ -1392,35 +2107,37 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
         .flex_row()
         .flex_wrap()
         .gap_2()
-        .child(icon_pill(
+        .child(pill_btn(
             "dsp_compressor",
-            if audio_cfg.compressor_enabled {
+            Some(if audio_cfg.compressor_enabled {
                 MaterialIcon::Check
             } else {
                 MaterialIcon::Tune
-            },
-            if audio_cfg.compressor_enabled {
+            }),
+            Some(SharedString::from(if audio_cfg.compressor_enabled {
                 "Compressor: ON"
             } else {
                 "Compressor: OFF"
-            },
+            })),
+            false,
             audio_cfg.compressor_enabled,
             p,
             |this, _, cx| this.toggle_compressor(cx),
             cx,
         ))
-        .child(icon_pill(
+        .child(pill_btn(
             "dsp_skip_silences",
-            if audio_cfg.skip_silences {
+            Some(if audio_cfg.skip_silences {
                 MaterialIcon::Check
             } else {
                 MaterialIcon::Tune
-            },
-            if audio_cfg.skip_silences {
+            }),
+            Some(SharedString::from(if audio_cfg.skip_silences {
                 "Skip Silences: ON"
             } else {
                 "Skip Silences: OFF"
-            },
+            })),
+            false,
             audio_cfg.skip_silences,
             p,
             |this, _, cx| this.toggle_skip_silences(cx),
@@ -1432,9 +2149,11 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
         } else {
             format!("Fade: {:.1}s", ms as f32 / 1000.0)
         };
-        dsp_row = dsp_row.child(pill_button(
+        dsp_row = dsp_row.child(pill_btn(
             SharedString::from(format!("dsp_xfade_{ms}")),
-            label,
+            None,
+            Some(SharedString::from(label)),
+            false,
             audio_cfg.crossfade_ms == ms,
             p,
             move |this, _, cx| this.set_crossfade_ms(ms, cx),
@@ -1442,31 +2161,27 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
         ));
     }
 
+    let eq_master = pill_btn(
+        "eq_master_toggle",
+        Some(MaterialIcon::Tune),
+        Some(SharedString::from(if audio_cfg.eq_enabled {
+            "EQ: ON"
+        } else {
+            "EQ: OFF"
+        })),
+        false,
+        audio_cfg.eq_enabled,
+        p,
+        |this, _, cx| this.toggle_eq_enabled(cx),
+        cx,
+    )
+    .into_any_element();
+
     div()
         .flex()
         .flex_col()
         .gap_6()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_heading("Equalizer & Audio DSP", p))
-                .child(icon_pill(
-                    "eq_master_toggle",
-                    MaterialIcon::Tune,
-                    if audio_cfg.eq_enabled {
-                        "EQ: ON"
-                    } else {
-                        "EQ: OFF"
-                    },
-                    audio_cfg.eq_enabled,
-                    p,
-                    |this, _, cx| this.toggle_eq_enabled(cx),
-                    cx,
-                )),
-        )
+        .child(shelf_header(None, "Equalizer & Audio DSP", Some(eq_master), p))
         .child(presets_row)
         .child(bands_box)
         .child(
@@ -1479,7 +2194,7 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(section_heading("Pear Audio Enhancements", p))
+                .child(div().text_base().font_weight(gpui::FontWeight::BOLD).child("Audio Enhancements"))
                 .child(dsp_row),
         )
         .child(
@@ -1492,7 +2207,7 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(section_heading("Live Spectrum Visualizer", p))
+                .child(div().text_base().font_weight(gpui::FontWeight::BOLD).child("Live Spectrum Visualizer"))
                 .child(app.spectrum_view.clone()),
         )
 }
@@ -1504,13 +2219,14 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
         .flex()
         .flex_col()
         .gap_3()
-        .child(section_heading("Plugins (Pear Architecture)", p));
+        .child(shelf_header(None, "Plugins & Extensions", None, p));
+
     for (meta, enabled) in &app.plugins_state {
         let id = meta.id;
         let is_enabled = *enabled;
         plugins_box = plugins_box.child(
             div()
-                .p_3p5()
+                .p_4()
                 .rounded_lg()
                 .bg(p.surface)
                 .border_1()
@@ -1519,7 +2235,7 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap_4()
                 .child(
                     div()
                         .flex_1()
@@ -1557,14 +2273,19 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                                 .child(meta.description),
                         ),
                 )
-                .child(icon_pill(
+                .child(pill_btn(
                     SharedString::from(format!("plugin_toggle_{id}")),
-                    if is_enabled {
+                    Some(if is_enabled {
                         MaterialIcon::Check
                     } else {
                         MaterialIcon::Plugins
-                    },
-                    if is_enabled { "Enabled" } else { "Disabled" },
+                    }),
+                    Some(SharedString::from(if is_enabled {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    })),
+                    false,
                     is_enabled,
                     p,
                     move |this, _, cx| this.toggle_plugin(id, cx),
@@ -1575,10 +2296,11 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
 
     let mut themes_row = div().flex().flex_row().flex_wrap().gap_2();
     for (i, &preset) in THEME_PRESETS.iter().enumerate() {
-        themes_row = themes_row.child(icon_pill(
+        themes_row = themes_row.child(pill_btn(
             SharedString::from(format!("theme_preset_{i}")),
-            MaterialIcon::Palette,
-            preset,
+            Some(MaterialIcon::Palette),
+            Some(SharedString::from(preset)),
+            false,
             app.config.theme.preset == preset,
             p,
             move |this, _, cx| this.set_theme_preset(preset, cx),
@@ -1601,7 +2323,7 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(section_heading("Theme Presets", p))
+                .child(div().text_base().font_weight(gpui::FontWeight::BOLD).child("Theme Presets"))
                 .child(themes_row),
         )
         .child(
@@ -1614,7 +2336,12 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(section_heading("YouTube Music Account (Optional)", p))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("YouTube Music Account"),
+                )
                 .child(
                     div()
                         .flex()
@@ -1622,20 +2349,22 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                         .items_center()
                         .gap_2()
                         .child(div().flex_1().child(app.cookie_input.clone()))
-                        .child(icon_pill(
+                        .child(pill_btn(
                             "auth_cookie_apply",
-                            MaterialIcon::Key,
-                            "Use Cookie",
+                            Some(MaterialIcon::Key),
+                            Some("Use Cookie".into()),
+                            false,
                             false,
                             p,
                             |this, _, cx| this.apply_cookie_auth(cx),
                             cx,
                         ))
-                        .child(icon_pill(
+                        .child(pill_btn(
                             "auth_oauth_start",
-                            MaterialIcon::Key,
-                            "OAuth Device Code",
+                            Some(MaterialIcon::Key),
+                            Some("OAuth Device Code".into()),
                             true,
+                            false,
                             p,
                             |this, _, cx| this.start_oauth_login(cx),
                             cx,
@@ -1656,10 +2385,11 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                                 "Visit {} and enter code: {}",
                                 code.verification_url, code.user_code
                             ))))
-                            .child(icon_pill(
+                            .child(pill_btn(
                                 "auth_oauth_poll",
-                                MaterialIcon::Check,
-                                "Complete Sign-In",
+                                Some(MaterialIcon::Check),
+                                Some("Complete Sign-In".into()),
+                                false,
                                 true,
                                 p,
                                 |this, _, cx| this.complete_oauth_login(cx),
@@ -1678,7 +2408,12 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(section_heading("ListenBrainz Scrobbler Token", p))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("ListenBrainz Scrobbler Token"),
+                )
                 .child(
                     div()
                         .flex()
@@ -1686,10 +2421,11 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                         .items_center()
                         .gap_2()
                         .child(div().flex_1().child(app.scrobble_token_input.clone()))
-                        .child(icon_pill(
+                        .child(pill_btn(
                             "scrobbler_save",
-                            MaterialIcon::Save,
-                            "Save Token",
+                            Some(MaterialIcon::Save),
+                            Some("Save Token".into()),
+                            false,
                             false,
                             p,
                             |this, _, cx| this.save_scrobbler_token(cx),
@@ -1727,7 +2463,7 @@ pub fn render_mini_player(
         .flex_row()
         .items_center()
         .gap_3()
-        .child(artwork(thumb, 64.0, p))
+        .child(artwork(thumb, 64.0, 6.0, p))
         .child(
             div()
                 .flex_1()
@@ -1739,6 +2475,7 @@ pub fn render_mini_player(
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(p.text)
                         .truncate()
                         .child(SharedString::from(title)),
                 )
@@ -1753,34 +2490,42 @@ pub fn render_mini_player(
                     div()
                         .flex()
                         .flex_row()
-                        .gap_1p5()
-                        .child(icon_button(
+                        .gap_1()
+                        .child(ghost_icon_btn(
                             "mini_prev",
                             MaterialIcon::SkipPrev,
+                            20.0,
+                            32.0,
                             false,
                             p,
                             |this, _, cx| this.prev_track(cx),
                             cx,
                         ))
-                        .child(icon_button(
+                        .child(ghost_icon_btn(
                             "mini_play",
                             play_icon,
+                            24.0,
+                            34.0,
                             true,
                             p,
                             |this, _, cx| this.toggle_play_pause(cx),
                             cx,
                         ))
-                        .child(icon_button(
+                        .child(ghost_icon_btn(
                             "mini_next",
                             MaterialIcon::SkipNext,
+                            20.0,
+                            32.0,
                             false,
                             p,
                             |this, _, cx| this.next_track(cx),
                             cx,
                         ))
-                        .child(icon_button(
+                        .child(ghost_icon_btn(
                             "mini_expand",
                             MaterialIcon::Expand,
+                            18.0,
+                            32.0,
                             false,
                             p,
                             |this, window, cx| this.toggle_mini_mode(window, cx),

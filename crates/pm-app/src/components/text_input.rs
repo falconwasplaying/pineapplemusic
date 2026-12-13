@@ -74,6 +74,7 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    frameless: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -95,7 +96,13 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            frameless: false,
         }
+    }
+
+    pub fn frameless(mut self) -> Self {
+        self.frameless = true;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -669,13 +676,15 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .h(px(36.))
-            .px_3()
+            .when(!self.frameless, |el| {
+                el.px_3()
+                    .rounded_md()
+                    .bg(self.palette.surface)
+                    .border_1()
+                    .border_color(border_color)
+            })
             .flex()
             .items_center()
-            .rounded_md()
-            .bg(self.palette.surface)
-            .border_1()
-            .border_color(border_color)
             .text_sm()
             .line_height(px(22.))
             .child(TextElement { input: cx.entity() })

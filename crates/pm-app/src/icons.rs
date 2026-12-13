@@ -43,10 +43,23 @@ pub enum MaterialIcon {
     Key,
     Save,
     Tune,
+    Menu,
+    ChevronLeft,
+    ChevronRight,
+    ArrowDropUp,
+    ArrowDropDown,
+    Close,
+    NewReleases,
+    TrendingUp,
+    Mood,
+    LibraryMusic,
+    Settings,
+    Person,
+    MoreVert,
 }
 
 impl MaterialIcon {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 47] = [
         Self::Home,
         Self::HomeFilled,
         Self::Explore,
@@ -81,6 +94,19 @@ impl MaterialIcon {
         Self::Key,
         Self::Save,
         Self::Tune,
+        Self::Menu,
+        Self::ChevronLeft,
+        Self::ChevronRight,
+        Self::ArrowDropUp,
+        Self::ArrowDropDown,
+        Self::Close,
+        Self::NewReleases,
+        Self::TrendingUp,
+        Self::Mood,
+        Self::LibraryMusic,
+        Self::Settings,
+        Self::Person,
+        Self::MoreVert,
     ];
 
     /// Virtual GPUI asset path passed to `gpui::svg().path(...)`.
@@ -120,6 +146,19 @@ impl MaterialIcon {
             Self::Key => "icons/key.svg",
             Self::Save => "icons/save.svg",
             Self::Tune => "icons/tune.svg",
+            Self::Menu => "icons/menu.svg",
+            Self::ChevronLeft => "icons/chevron_left.svg",
+            Self::ChevronRight => "icons/chevron_right.svg",
+            Self::ArrowDropUp => "icons/arrow_drop_up.svg",
+            Self::ArrowDropDown => "icons/arrow_drop_down.svg",
+            Self::Close => "icons/close.svg",
+            Self::NewReleases => "icons/new_releases.svg",
+            Self::TrendingUp => "icons/trending_up.svg",
+            Self::Mood => "icons/mood.svg",
+            Self::LibraryMusic => "icons/library_music.svg",
+            Self::Settings => "icons/settings.svg",
+            Self::Person => "icons/person.svg",
+            Self::MoreVert => "icons/more_vert.svg",
         }
     }
 
@@ -160,6 +199,19 @@ impl MaterialIcon {
             Self::Key => rounded::ICON_KEY,
             Self::Save => rounded::ICON_SAVE,
             Self::Tune => rounded::ICON_TUNE,
+            Self::Menu => rounded::ICON_MENU,
+            Self::ChevronLeft => rounded::ICON_CHEVRON_LEFT,
+            Self::ChevronRight => rounded::ICON_CHEVRON_RIGHT,
+            Self::ArrowDropUp => rounded::ICON_ARROW_DROP_UP,
+            Self::ArrowDropDown => rounded::ICON_ARROW_DROP_DOWN,
+            Self::Close => rounded::ICON_CLOSE,
+            Self::NewReleases => rounded::ICON_NEW_RELEASES,
+            Self::TrendingUp => rounded::ICON_TRENDING_UP,
+            Self::Mood => rounded::ICON_MOOD,
+            Self::LibraryMusic => rounded::ICON_LIBRARY_MUSIC,
+            Self::Settings => rounded::ICON_SETTINGS,
+            Self::Person => rounded::ICON_PERSON,
+            Self::MoreVert => rounded::ICON_MORE_VERT,
         }
     }
 

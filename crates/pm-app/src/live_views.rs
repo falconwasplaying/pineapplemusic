@@ -3,24 +3,25 @@
 use std::time::Duration;
 
 use gpui::{
-    Context, Corners, IntoElement, ParentElement, Render, SharedString, Styled, WeakEntity,
-    Window, canvas, div, fill, point, px, size,
+    Context, Corners, CursorStyle, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div, fill, point,
+    px, size,
 };
 use pm_core::{PlaybackSnapshot, PlaybackStatus, RepeatMode, format_duration};
 
 use crate::app::PineappleApp;
-use crate::components::{SliderState, horizontal_slider};
+use crate::components::{SliderState, horizontal_slider, top_progress_slider};
 use crate::icons::MaterialIcon;
-use crate::state::NavTab;
 use crate::theme::ThemePalette;
-use crate::views::{artwork, icon_button};
+use crate::views::{artwork, ghost_icon_btn};
 
-/// Isolated player bar entity so 60 Hz seek/time ticks do not re-render main browse pages.
+/// Isolated YouTube Music-style `74px` docked player bar with top-edge hairline progress scrubber.
 pub struct PlaybackBarView {
     app: WeakEntity<PineappleApp>,
     snapshot: PlaybackSnapshot,
     palette: ThemePalette,
-    lyrics_active: bool,
+    now_playing_open: bool,
+    is_downloading: bool,
     seek_slider: SliderState,
     volume_slider: SliderState,
 }
@@ -35,7 +36,8 @@ impl PlaybackBarView {
             app,
             snapshot,
             palette,
-            lyrics_active: false,
+            now_playing_open: false,
+            is_downloading: false,
             seek_slider: SliderState::new(),
             volume_slider: SliderState::new(),
         }
@@ -45,12 +47,14 @@ impl PlaybackBarView {
         &mut self,
         snapshot: PlaybackSnapshot,
         palette: ThemePalette,
-        lyrics_active: bool,
+        now_playing_open: bool,
+        is_downloading: bool,
         cx: &mut Context<Self>,
     ) {
         self.snapshot = snapshot;
         self.palette = palette;
-        self.lyrics_active = lyrics_active;
+        self.now_playing_open = now_playing_open;
+        self.is_downloading = is_downloading;
         cx.notify();
     }
 
@@ -75,9 +79,13 @@ impl Render for PlaybackBarView {
         let title = track
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "Nothing playing".to_owned());
-        let artist = track
-            .map(|t| t.artists_display())
-            .unwrap_or_else(|| "Search or pick a song to start".to_owned());
+        let subtitle = match track {
+            Some(t) => match &t.album {
+                Some(alb) => format!("{} • {}", t.artists_display(), alb.title),
+                None => t.artists_display(),
+            },
+            None => "Search or pick a song to start".to_owned(),
+        };
         let thumb = track.and_then(|t| t.best_thumbnail().map(|th| th.url.as_str()));
 
         let total_secs = self
@@ -91,6 +99,13 @@ impl Render for PlaybackBarView {
         } else {
             0.0
         };
+
+        let pos_text = format_duration(self.snapshot.position);
+        let dur_text = self
+            .snapshot
+            .duration
+            .map(format_duration)
+            .unwrap_or_else(|| "0:00".to_owned());
 
         let play_icon = match self.snapshot.status {
             PlaybackStatus::Playing => MaterialIcon::Pause,
@@ -107,75 +122,48 @@ impl Render for PlaybackBarView {
         let app_for_vol = self.app.clone();
 
         div()
-            .h(px(92.))
+            .h(px(74.))
             .flex_shrink_0()
-            .px_5()
-            .py_2p5()
             .bg(p.player_bar)
-            .border_t_1()
-            .border_color(p.border)
             .flex()
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .child(
-                div()
-                    .w(px(260.))
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(artwork(thumb, 54.0, p))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(SharedString::from(title)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .truncate()
-                                    .child(SharedString::from(artist)),
-                            ),
-                    ),
-            )
+            .flex_col()
+            .child(top_progress_slider(
+                "bar_seek_slider",
+                self.seek_slider.clone(),
+                progress,
+                p,
+                move |ratio, _, cx| {
+                    if let Some(total) = seek_total {
+                        let target = total.mul_f32(ratio.clamp(0.0, 1.0));
+                        let _ = app_for_seek.update(cx, |app, cx| {
+                            app.seek_to(target, cx);
+                        });
+                    }
+                },
+            ))
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
+                    .px_3()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .items_center()
-                    .gap_1p5()
+                    .justify_between()
+                    .gap_4()
                     .child(
                         div()
+                            .w(px(260.))
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
-                            .child(icon_button(
-                                "bar_shuffle",
-                                MaterialIcon::Shuffle,
-                                self.snapshot.shuffle,
-                                p,
-                                |this, _, cx| {
-                                    let _ = this.app.update(cx, |app, cx| app.toggle_shuffle(cx));
-                                },
-                                cx,
-                            ))
-                            .child(icon_button(
+                            .gap_1p5()
+                            .child(ghost_icon_btn(
                                 "bar_prev",
                                 MaterialIcon::SkipPrev,
+                                22.0,
+                                36.0,
                                 false,
                                 p,
                                 |this, _, cx| {
@@ -183,10 +171,12 @@ impl Render for PlaybackBarView {
                                 },
                                 cx,
                             ))
-                            .child(icon_button(
+                            .child(ghost_icon_btn(
                                 "bar_play",
                                 play_icon,
-                                true,
+                                30.0,
+                                42.0,
+                                false,
                                 p,
                                 |this, _, cx| {
                                     let _ =
@@ -194,9 +184,11 @@ impl Render for PlaybackBarView {
                                 },
                                 cx,
                             ))
-                            .child(icon_button(
+                            .child(ghost_icon_btn(
                                 "bar_next",
                                 MaterialIcon::SkipNext,
+                                22.0,
+                                36.0,
                                 false,
                                 p,
                                 |this, _, cx| {
@@ -204,115 +196,182 @@ impl Render for PlaybackBarView {
                                 },
                                 cx,
                             ))
-                            .child(icon_button(
-                                "bar_repeat",
-                                repeat_icon,
-                                self.snapshot.repeat != RepeatMode::Off,
+                            .child(
+                                div()
+                                    .ml_2()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(SharedString::from(format!("{pos_text} / {dur_text}"))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("bar_track_open_watch")
+                                    .min_w_0()
+                                    .max_w(px(460.))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let _ = this
+                                            .app
+                                            .update(cx, |app, cx| app.toggle_now_playing(cx));
+                                    }))
+                                    .child(artwork(thumb, 40.0, 4.0, p))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(SharedString::from(title)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .truncate()
+                                                    .child(SharedString::from(subtitle)),
+                                            ),
+                                    ),
+                            )
+                            .child(ghost_icon_btn(
+                                "bar_radio",
+                                MaterialIcon::Radio,
+                                18.0,
+                                32.0,
+                                false,
                                 p,
                                 |this, _, cx| {
-                                    let _ = this.app.update(cx, |app, cx| app.cycle_repeat(cx));
+                                    let _ = this
+                                        .app
+                                        .update(cx, |app, cx| app.fill_radio_from_current(cx));
+                                },
+                                cx,
+                            ))
+                            .child(ghost_icon_btn(
+                                "bar_download",
+                                if self.is_downloading {
+                                    MaterialIcon::Refresh
+                                } else {
+                                    MaterialIcon::Download
+                                },
+                                18.0,
+                                32.0,
+                                false,
+                                p,
+                                |this, _, cx| {
+                                    let _ = this
+                                        .app
+                                        .update(cx, |app, cx| app.download_current_track(cx));
                                 },
                                 cx,
                             )),
                     )
                     .child(
                         div()
-                            .w_full()
-                            .max_w(px(560.))
+                            .w(px(260.))
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(40.))
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .text_right()
-                                    .child(SharedString::from(format_duration(
-                                        self.snapshot.position,
-                                    ))),
-                            )
-                            .child(div().flex_1().child(horizontal_slider(
-                                "bar_seek_slider",
-                                self.seek_slider.clone(),
-                                progress,
+                            .justify_end()
+                            .gap_1()
+                            .child(ghost_icon_btn(
+                                "bar_mute",
+                                if self.snapshot.muted {
+                                    MaterialIcon::VolumeOff
+                                } else {
+                                    MaterialIcon::VolumeUp
+                                },
+                                19.0,
+                                34.0,
+                                self.snapshot.muted,
+                                p,
+                                |this, _, cx| {
+                                    let _ = this.app.update(cx, |app, cx| app.toggle_mute(cx));
+                                },
+                                cx,
+                            ))
+                            .child(div().w(px(80.)).mr_1().child(horizontal_slider(
+                                "bar_volume_slider",
+                                self.volume_slider.clone(),
+                                if self.snapshot.muted {
+                                    0.0
+                                } else {
+                                    self.snapshot.volume
+                                },
                                 p,
                                 move |ratio, _, cx| {
-                                    if let Some(total) = seek_total {
-                                        let target = total.mul_f32(ratio.clamp(0.0, 1.0));
-                                        let _ = app_for_seek.update(cx, |app, cx| {
-                                            app.seek_to(target, cx);
-                                        });
-                                    }
+                                    let _ = app_for_vol.update(cx, |app, cx| {
+                                        app.set_volume(ratio, cx);
+                                    });
                                 },
                             )))
-                            .child(
-                                div()
-                                    .w(px(40.))
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(SharedString::from(
-                                        self.snapshot
-                                            .duration
-                                            .map(format_duration)
-                                            .unwrap_or_else(|| "--:--".to_owned()),
-                                    )),
-                            ),
+                            .child(ghost_icon_btn(
+                                "bar_repeat",
+                                repeat_icon,
+                                19.0,
+                                34.0,
+                                self.snapshot.repeat != RepeatMode::Off,
+                                p,
+                                |this, _, cx| {
+                                    let _ = this.app.update(cx, |app, cx| app.cycle_repeat(cx));
+                                },
+                                cx,
+                            ))
+                            .child(ghost_icon_btn(
+                                "bar_shuffle",
+                                MaterialIcon::Shuffle,
+                                19.0,
+                                34.0,
+                                self.snapshot.shuffle,
+                                p,
+                                |this, _, cx| {
+                                    let _ = this.app.update(cx, |app, cx| app.toggle_shuffle(cx));
+                                },
+                                cx,
+                            ))
+                            .child(ghost_icon_btn(
+                                "bar_watch_toggle",
+                                if self.now_playing_open {
+                                    MaterialIcon::ArrowDropDown
+                                } else {
+                                    MaterialIcon::ArrowDropUp
+                                },
+                                24.0,
+                                36.0,
+                                self.now_playing_open,
+                                p,
+                                |this, _, cx| {
+                                    let _ =
+                                        this.app.update(cx, |app, cx| app.toggle_now_playing(cx));
+                                },
+                                cx,
+                            )),
                     ),
-            )
-            .child(
-                div()
-                    .w(px(230.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(icon_button(
-                        "bar_mute",
-                        if self.snapshot.muted {
-                            MaterialIcon::VolumeOff
-                        } else {
-                            MaterialIcon::VolumeUp
-                        },
-                        self.snapshot.muted,
-                        p,
-                        |this, _, cx| {
-                            let _ = this.app.update(cx, |app, cx| app.toggle_mute(cx));
-                        },
-                        cx,
-                    ))
-                    .child(div().flex_1().child(horizontal_slider(
-                        "bar_volume_slider",
-                        self.volume_slider.clone(),
-                        if self.snapshot.muted {
-                            0.0
-                        } else {
-                            self.snapshot.volume
-                        },
-                        p,
-                        move |ratio, _, cx| {
-                            let _ = app_for_vol.update(cx, |app, cx| {
-                                app.set_volume(ratio, cx);
-                            });
-                        },
-                    )))
-                    .child(icon_button(
-                        "bar_lyrics",
-                        if self.lyrics_active {
-                            MaterialIcon::LyricsFilled
-                        } else {
-                            MaterialIcon::Lyrics
-                        },
-                        self.lyrics_active,
-                        p,
-                        |this, _, cx| {
-                            let _ = this
-                                .app
-                                .update(cx, |app, cx| app.select_nav_tab(NavTab::Lyrics, cx));
-                        },
-                        cx,
-                    )),
             )
     }
 }

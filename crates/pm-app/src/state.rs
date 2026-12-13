@@ -22,12 +22,16 @@ pub enum NavTab {
     Plugins,
 }
 
+/// Active tab inside the YouTube Music-style Watch / Now Playing split panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchTab {
+    UpNext,
+    Lyrics,
+}
+
 impl NavTab {
-    pub const ALL: [Self; 8] = [
-        Self::Home,
-        Self::Explore,
-        Self::Search,
-        Self::Queue,
+    pub const PRIMARY: [Self; 3] = [Self::Home, Self::Explore, Self::Queue];
+    pub const UTILITIES: [Self; 4] = [
         Self::Lyrics,
         Self::Downloads,
         Self::Equalizer,
@@ -43,7 +47,20 @@ impl NavTab {
             Self::Lyrics => "Lyrics",
             Self::Downloads => "Downloads",
             Self::Equalizer => "Equalizer & DSP",
-            Self::Plugins => "Plugins & Settings",
+            Self::Plugins => "Settings & Plugins",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Explore => "Explore",
+            Self::Search => "Search",
+            Self::Queue => "Queue",
+            Self::Lyrics => "Lyrics",
+            Self::Downloads => "Offline",
+            Self::Equalizer => "EQ",
+            Self::Plugins => "Settings",
         }
     }
 
@@ -72,8 +89,8 @@ impl NavTab {
             (Self::Lyrics, false) => MaterialIcon::Lyrics,
             (Self::Downloads, _) => MaterialIcon::Download,
             (Self::Equalizer, _) => MaterialIcon::Equalizer,
-            (Self::Plugins, true) => MaterialIcon::PluginsFilled,
-            (Self::Plugins, false) => MaterialIcon::Plugins,
+            (Self::Plugins, true) => MaterialIcon::Settings,
+            (Self::Plugins, false) => MaterialIcon::Settings,
         }
     }
 }

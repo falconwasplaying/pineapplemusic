@@ -5,6 +5,7 @@ use pm_core::ThemeConfig;
 
 /// Preset theme identifiers available in the UI.
 pub const THEME_PRESETS: &[&str] = &[
+    "YouTube Music",
     "Pear Dark",
     "Catppuccin Mocha",
     "Tokyo Night",
@@ -34,10 +35,11 @@ impl ThemePalette {
     /// Resolves a preset palette and applies an optional custom hex override (`#RRGGBB`).
     pub fn from_config(config: &ThemeConfig) -> Self {
         let mut palette = match config.preset.as_str() {
+            "Pear Dark" => Self::pear_dark(),
             "Catppuccin Mocha" => Self::catppuccin_mocha(),
             "Tokyo Night" => Self::tokyo_night(),
             "Midnight Rose" => Self::midnight_rose(),
-            _ => Self::pear_dark(),
+            _ => Self::youtube_music(),
         };
 
         if let Some(hex) = config.custom_accent_hex.as_deref().and_then(parse_hex_rgb) {
@@ -45,6 +47,25 @@ impl ThemePalette {
             palette.accent_soft = rgba((hex_to_u32(hex) << 8) | 0x33);
         }
         palette
+    }
+
+    pub fn youtube_music() -> Self {
+        Self {
+            name: "YouTube Music",
+            bg: rgb(0x030303),
+            sidebar: rgb(0x030303),
+            surface: rgb(0x161616),
+            surface_hover: rgb(0x272727),
+            surface_active: rgb(0x2e2e2e),
+            player_bar: rgb(0x212121),
+            border: rgba(0xffffff1c),
+            text: rgb(0xffffff),
+            text_muted: rgb(0xaaaaaa),
+            accent: rgb(0xff0033),
+            accent_soft: rgba(0xff003329),
+            success: rgb(0x2ba640),
+            danger: rgb(0xff4e45),
+        }
     }
 
     pub fn pear_dark() -> Self {
@@ -161,8 +182,9 @@ mod tests {
 
     #[test]
     fn cycles_presets_and_applies_custom_accent() {
+        assert_eq!(next_theme_preset("YouTube Music"), "Pear Dark");
         assert_eq!(next_theme_preset("Pear Dark"), "Catppuccin Mocha");
-        assert_eq!(next_theme_preset("Midnight Rose"), "Pear Dark");
+        assert_eq!(next_theme_preset("Midnight Rose"), "YouTube Music");
 
         let cfg = ThemeConfig {
             preset: "Tokyo Night".to_owned(),

@@ -79,7 +79,7 @@ pub struct ThemeConfig {
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            preset: "Pear Dark".to_owned(),
+            preset: "YouTube Music".to_owned(),
             dynamic_album_accent: true,
             custom_accent_hex: None,
         }
