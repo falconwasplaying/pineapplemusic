@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::icons::MaterialIcon;
 use pm_core::{HomeSection, SearchResults, Track};
 use pm_ytm::{
     AlbumDetail, ArtistDetail, DeviceAndUserCode, ExploreData, OAuth2ClientID, OAuth2Tokens,
@@ -46,16 +47,33 @@ impl NavTab {
         }
     }
 
-    pub fn badge(self) -> &'static str {
+    pub fn id_key(self) -> &'static str {
         match self {
-            Self::Home => "HM",
-            Self::Explore => "EX",
-            Self::Search => "SR",
-            Self::Queue => "QU",
-            Self::Lyrics => "LY",
-            Self::Downloads => "DL",
-            Self::Equalizer => "EQ",
-            Self::Plugins => "PL",
+            Self::Home => "home",
+            Self::Explore => "explore",
+            Self::Search => "search",
+            Self::Queue => "queue",
+            Self::Lyrics => "lyrics",
+            Self::Downloads => "downloads",
+            Self::Equalizer => "equalizer",
+            Self::Plugins => "plugins",
+        }
+    }
+
+    pub fn icon(self, active: bool) -> MaterialIcon {
+        match (self, active) {
+            (Self::Home, true) => MaterialIcon::HomeFilled,
+            (Self::Home, false) => MaterialIcon::Home,
+            (Self::Explore, true) => MaterialIcon::ExploreFilled,
+            (Self::Explore, false) => MaterialIcon::Explore,
+            (Self::Search, _) => MaterialIcon::Search,
+            (Self::Queue, _) => MaterialIcon::Queue,
+            (Self::Lyrics, true) => MaterialIcon::LyricsFilled,
+            (Self::Lyrics, false) => MaterialIcon::Lyrics,
+            (Self::Downloads, _) => MaterialIcon::Download,
+            (Self::Equalizer, _) => MaterialIcon::Equalizer,
+            (Self::Plugins, true) => MaterialIcon::PluginsFilled,
+            (Self::Plugins, false) => MaterialIcon::Plugins,
         }
     }
 }

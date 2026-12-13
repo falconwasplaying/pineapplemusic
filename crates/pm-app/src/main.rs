@@ -3,6 +3,7 @@
 mod app;
 mod components;
 mod http_client;
+mod icons;
 mod state;
 mod theme;
 mod views;
@@ -20,6 +21,7 @@ use tracing::warn;
 use crate::app::{PineappleApp, bind_app_keys};
 use crate::components::bind_text_input_keys;
 use crate::http_client::ReqwestHttpClient;
+use crate::icons::MaterialAssetSource;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -55,6 +57,7 @@ fn main() {
     let mut plugin_cmd_rx_opt = Some(plugin_cmd_rx);
 
     Application::new()
+        .with_assets(MaterialAssetSource)
         .with_http_client(ReqwestHttpClient::new(rt_handle))
         .run(move |cx| {
             bind_app_keys(cx);

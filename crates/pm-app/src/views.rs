@@ -13,6 +13,7 @@ use pm_core::{
 
 use crate::app::PineappleApp;
 use crate::components::horizontal_slider;
+use crate::icons::{MaterialIcon, material_icon};
 use crate::state::{DetailPage, EQ_PRESETS, NavTab};
 use crate::theme::{THEME_PRESETS, ThemePalette};
 
@@ -25,9 +26,10 @@ const QUICK_SEARCH_TOPICS: &[&str] = &[
     "City Pop",
 ];
 
-fn pill_button(
+fn action_pill(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
+    icon: Option<MaterialIcon>,
+    label: Option<SharedString>,
     active: bool,
     p: ThemePalette,
     on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
@@ -36,14 +38,19 @@ fn pill_button(
     let bg = if active { p.accent } else { p.surface };
     let fg = if active { p.bg } else { p.text };
 
-    div()
+    let mut el = div()
         .id(id)
-        .px_3()
+        .px(if label.is_some() { px(11.) } else { px(8.) })
         .py_1p5()
         .rounded_md()
         .bg(bg)
         .border_1()
         .border_color(if active { p.accent } else { p.border })
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(fg)
@@ -55,8 +62,49 @@ fn pill_button(
                 s.bg(p.surface_hover)
             }
         })
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .child(label.into())
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
+
+    if let Some(ic) = icon {
+        el = el.child(material_icon(ic, 16.0, fg));
+    }
+    if let Some(text) = label {
+        el = el.child(text);
+    }
+    el
+}
+
+fn pill_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    action_pill(id, None, Some(label.into()), active, p, on_click, cx)
+}
+
+fn icon_pill(
+    id: impl Into<ElementId>,
+    icon: MaterialIcon,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    action_pill(id, Some(icon), Some(label.into()), active, p, on_click, cx)
+}
+
+fn icon_button(
+    id: impl Into<ElementId>,
+    icon: MaterialIcon,
+    active: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    action_pill(id, Some(icon), None, active, p, on_click, cx)
 }
 
 fn artwork(url: Option<&str>, size_px: f32, p: ThemePalette) -> AnyElement {
@@ -79,10 +127,11 @@ fn artwork(url: Option<&str>, size_px: f32, p: ThemePalette) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .text_xs()
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(p.accent)
-            .child("PM")
+            .child(material_icon(
+                MaterialIcon::MusicNote,
+                (size_px * 0.45).clamp(16.0, 44.0),
+                p.accent,
+            ))
             .into_any_element()
     }
 }
@@ -196,17 +245,22 @@ fn render_track_row(
                 .text_right()
                 .child(SharedString::from(dur)),
         )
-        .child(pill_button(
+        .child(icon_pill(
             SharedString::from(format!("{id_prefix}_q_{idx}")),
-            "+ Queue",
+            MaterialIcon::Add,
+            "Queue",
             false,
             p,
             move |this, _, cx| this.enqueue_track(queue_track.clone(), cx),
             cx,
         ))
-        .child(pill_button(
+        .child(icon_button(
             SharedString::from(format!("{id_prefix}_dl_{idx}")),
-            if is_downloading { "..." } else { "Save" },
+            if is_downloading {
+                MaterialIcon::Refresh
+            } else {
+                MaterialIcon::Download
+            },
             false,
             p,
             move |this, _, cx| this.download_track(dl_track.clone(), cx),
@@ -322,9 +376,10 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
     let mut nav_list = div().flex().flex_col().gap_1();
     for tab in NavTab::ALL {
         let active = app.nav_tab == tab && app.detail_page.is_none();
+        let icon_color = if active { p.accent } else { p.text_muted };
         nav_list = nav_list.child(
             div()
-                .id(SharedString::from(format!("nav_{}", tab.badge())))
+                .id(SharedString::from(format!("nav_{}", tab.id_key())))
                 .px_3()
                 .py_2()
                 .rounded_md()
@@ -342,14 +397,7 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
                     this.detail_page = None;
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .w(px(24.))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(if active { p.accent } else { p.text_muted })
-                        .child(tab.badge()),
-                )
+                .child(material_icon(tab.icon(active), 18.0, icon_color))
                 .child(
                     div()
                         .text_sm()
@@ -388,16 +436,13 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
                         .gap_2p5()
                         .child(
                             div()
-                                .size(px(30.))
+                                .size(px(32.))
                                 .rounded_md()
                                 .bg(p.accent)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(p.bg)
-                                .child("PM"),
+                                .child(material_icon(MaterialIcon::MusicNote, 20.0, p.bg)),
                         )
                         .child(
                             div()
@@ -477,8 +522,9 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
         .items_center()
         .gap_3()
         .child(div().flex_1().max_w(px(520.)).child(app.search_input.clone()))
-        .child(pill_button(
+        .child(icon_pill(
             "topbar_search",
+            MaterialIcon::Search,
             if app.is_searching { "Searching..." } else { "Search" },
             true,
             p,
@@ -489,9 +535,9 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
             cx,
         ))
         .child(div().flex_1())
-        .child(pill_button(
+        .child(icon_button(
             "topbar_refresh",
-            "Refresh",
+            MaterialIcon::Refresh,
             false,
             p,
             |this, _, cx| {
@@ -501,17 +547,18 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
             },
             cx,
         ))
-        .child(pill_button(
+        .child(icon_pill(
             "topbar_theme",
-            format!("Theme: {}", p.name),
+            MaterialIcon::Palette,
+            p.name,
             false,
             p,
             |this, _, cx| this.cycle_theme(cx),
             cx,
         ))
-        .child(pill_button(
+        .child(icon_button(
             "topbar_mini",
-            "Mini Player",
+            MaterialIcon::MiniPlayer,
             false,
             p,
             |this, window, cx| this.toggle_mini_mode(window, cx),
@@ -677,8 +724,9 @@ fn render_explore_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                         .items_center()
                         .justify_between()
                         .child(section_heading("Top Songs", p))
-                        .child(pill_button(
+                        .child(icon_pill(
                             "explore_play_all",
+                            MaterialIcon::Play,
                             "Play All",
                             true,
                             p,
@@ -932,8 +980,9 @@ fn render_detail_page(
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(pill_button(
+                .child(icon_pill(
                     "detail_back",
+                    MaterialIcon::Back,
                     "Back",
                     false,
                     p,
@@ -958,8 +1007,9 @@ fn render_detail_page(
                         .gap_2()
                         .child(section_heading(title, p))
                         .child(div().text_sm().text_color(p.text_muted).child(subtitle))
-                        .child(pill_button(
+                        .child(icon_pill(
                             "detail_play_all",
+                            MaterialIcon::Play,
                             "Play All",
                             true,
                             p,
@@ -994,16 +1044,18 @@ fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(pill_button(
+                        .child(icon_pill(
                             "queue_fill_radio",
+                            MaterialIcon::Radio,
                             "Fill Radio",
                             true,
                             p,
                             |this, _, cx| this.fill_radio_from_current(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_pill(
                             "queue_clear",
+                            MaterialIcon::Delete,
                             "Clear",
                             false,
                             p,
@@ -1086,9 +1138,9 @@ fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                                 ),
                         ),
                 )
-                .child(pill_button(
+                .child(icon_button(
                     SharedString::from(format!("q_rem_{i}")),
-                    "Remove",
+                    MaterialIcon::Delete,
                     false,
                     p,
                     move |this, _, cx| {
@@ -1208,8 +1260,9 @@ fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                     format!("Offline Downloads ({})", app.downloads.len()),
                     p,
                 ))
-                .child(pill_button(
+                .child(icon_pill(
                     "dl_refresh",
+                    MaterialIcon::Refresh,
                     "Rescan Folder",
                     false,
                     p,
@@ -1233,7 +1286,7 @@ fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
             div()
                 .text_sm()
                 .text_color(p.text_muted)
-                .child("No offline tracks yet. Click \"Save\" on any song row to download it locally."),
+                .child("No offline tracks yet. Click the download icon on any song row to save it locally."),
         );
     }
 
@@ -1259,8 +1312,9 @@ fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                 .justify_between()
                 .gap_3()
                 .child(div().text_sm().truncate().child(SharedString::from(name)))
-                .child(pill_button(
+                .child(icon_pill(
                     SharedString::from(format!("dl_play_{i}")),
+                    MaterialIcon::Play,
                     "Play",
                     true,
                     p,
@@ -1348,8 +1402,13 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
         .flex_row()
         .flex_wrap()
         .gap_2()
-        .child(pill_button(
+        .child(icon_pill(
             "dsp_compressor",
+            if audio_cfg.compressor_enabled {
+                MaterialIcon::Check
+            } else {
+                MaterialIcon::Tune
+            },
             if audio_cfg.compressor_enabled {
                 "Compressor: ON"
             } else {
@@ -1360,8 +1419,13 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
             |this, _, cx| this.toggle_compressor(cx),
             cx,
         ))
-        .child(pill_button(
+        .child(icon_pill(
             "dsp_skip_silences",
+            if audio_cfg.skip_silences {
+                MaterialIcon::Check
+            } else {
+                MaterialIcon::Tune
+            },
             if audio_cfg.skip_silences {
                 "Skip Silences: ON"
             } else {
@@ -1399,8 +1463,9 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                 .items_center()
                 .justify_between()
                 .child(section_heading("Equalizer & Audio DSP", p))
-                .child(pill_button(
+                .child(icon_pill(
                     "eq_master_toggle",
+                    MaterialIcon::Tune,
                     if audio_cfg.eq_enabled {
                         "EQ: ON"
                     } else {
@@ -1517,8 +1582,13 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                                 .child(meta.description),
                         ),
                 )
-                .child(pill_button(
+                .child(icon_pill(
                     SharedString::from(format!("plugin_toggle_{id}")),
+                    if is_enabled {
+                        MaterialIcon::Check
+                    } else {
+                        MaterialIcon::Plugins
+                    },
                     if is_enabled { "Enabled" } else { "Disabled" },
                     is_enabled,
                     p,
@@ -1530,8 +1600,9 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
 
     let mut themes_row = div().flex().flex_row().flex_wrap().gap_2();
     for (i, &preset) in THEME_PRESETS.iter().enumerate() {
-        themes_row = themes_row.child(pill_button(
+        themes_row = themes_row.child(icon_pill(
             SharedString::from(format!("theme_preset_{i}")),
+            MaterialIcon::Palette,
             preset,
             app.config.theme.preset == preset,
             p,
@@ -1576,16 +1647,18 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                         .items_center()
                         .gap_2()
                         .child(div().flex_1().child(app.cookie_input.clone()))
-                        .child(pill_button(
+                        .child(icon_pill(
                             "auth_cookie_apply",
+                            MaterialIcon::Key,
                             "Use Cookie",
                             false,
                             p,
                             |this, _, cx| this.apply_cookie_auth(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_pill(
                             "auth_oauth_start",
+                            MaterialIcon::Key,
                             "OAuth Device Code",
                             true,
                             p,
@@ -1608,8 +1681,9 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                                 "Visit {} and enter code: {}",
                                 code.verification_url, code.user_code
                             ))))
-                            .child(pill_button(
+                            .child(icon_pill(
                                 "auth_oauth_poll",
+                                MaterialIcon::Check,
                                 "Complete Sign-In",
                                 true,
                                 p,
@@ -1637,8 +1711,9 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                         .items_center()
                         .gap_2()
                         .child(div().flex_1().child(app.scrobble_token_input.clone()))
-                        .child(pill_button(
+                        .child(icon_pill(
                             "scrobbler_save",
+                            MaterialIcon::Save,
                             "Save Token",
                             false,
                             p,
@@ -1672,15 +1747,14 @@ pub fn render_player_bar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
         0.0
     };
 
-    let play_label = match app.snapshot.status {
-        PlaybackStatus::Playing => "Pause",
-        PlaybackStatus::Loading => "Loading...",
-        PlaybackStatus::Paused | PlaybackStatus::Stopped => "Play",
+    let play_icon = match app.snapshot.status {
+        PlaybackStatus::Playing => MaterialIcon::Pause,
+        PlaybackStatus::Loading => MaterialIcon::Refresh,
+        PlaybackStatus::Paused | PlaybackStatus::Stopped => MaterialIcon::Play,
     };
-    let repeat_label = match app.snapshot.repeat {
-        RepeatMode::Off => "Repeat: Off",
-        RepeatMode::All => "Repeat: All",
-        RepeatMode::One => "Repeat: 1",
+    let repeat_icon = match app.snapshot.repeat {
+        RepeatMode::One => MaterialIcon::RepeatOne,
+        RepeatMode::Off | RepeatMode::All => MaterialIcon::Repeat,
     };
 
     let app_for_seek = cx.entity();
@@ -1744,45 +1818,41 @@ pub fn render_player_bar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(pill_button(
+                        .child(icon_button(
                             "bar_shuffle",
-                            if app.snapshot.shuffle {
-                                "Shuffle: On"
-                            } else {
-                                "Shuffle"
-                            },
+                            MaterialIcon::Shuffle,
                             app.snapshot.shuffle,
                             p,
                             |this, _, cx| this.toggle_shuffle(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_button(
                             "bar_prev",
-                            "Prev",
+                            MaterialIcon::SkipPrev,
                             false,
                             p,
                             |this, _, cx| this.prev_track(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_button(
                             "bar_play",
-                            play_label,
+                            play_icon,
                             true,
                             p,
                             |this, _, cx| this.toggle_play_pause(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_button(
                             "bar_next",
-                            "Next",
+                            MaterialIcon::SkipNext,
                             false,
                             p,
                             |this, _, cx| this.next_track(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_button(
                             "bar_repeat",
-                            repeat_label,
+                            repeat_icon,
                             app.snapshot.repeat != RepeatMode::Off,
                             p,
                             |this, _, cx| this.cycle_repeat(cx),
@@ -1841,9 +1911,13 @@ pub fn render_player_bar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(pill_button(
+                .child(icon_button(
                     "bar_mute",
-                    if app.snapshot.muted { "Muted" } else { "Vol" },
+                    if app.snapshot.muted {
+                        MaterialIcon::VolumeOff
+                    } else {
+                        MaterialIcon::VolumeUp
+                    },
                     app.snapshot.muted,
                     p,
                     |this, _, cx| this.toggle_mute(cx),
@@ -1864,9 +1938,13 @@ pub fn render_player_bar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                         });
                     },
                 )))
-                .child(pill_button(
+                .child(icon_button(
                     "bar_lyrics",
-                    "Lyrics",
+                    if app.nav_tab == NavTab::Lyrics {
+                        MaterialIcon::LyricsFilled
+                    } else {
+                        MaterialIcon::Lyrics
+                    },
                     app.nav_tab == NavTab::Lyrics,
                     p,
                     |this, _, cx| {
@@ -1893,10 +1971,10 @@ pub fn render_mini_player(
         .map(|t| t.artists_display())
         .unwrap_or_else(|| "Mini Player".to_owned());
     let thumb = track.and_then(|t| t.best_thumbnail().map(|th| th.url.as_str()));
-    let play_label = if app.snapshot.status == PlaybackStatus::Playing {
-        "Pause"
+    let play_icon = if app.snapshot.status == PlaybackStatus::Playing {
+        MaterialIcon::Pause
     } else {
-        "Play"
+        MaterialIcon::Play
     };
 
     div()
@@ -1934,33 +2012,33 @@ pub fn render_mini_player(
                         .flex()
                         .flex_row()
                         .gap_1p5()
-                        .child(pill_button(
+                        .child(icon_button(
                             "mini_prev",
-                            "Prev",
+                            MaterialIcon::SkipPrev,
                             false,
                             p,
                             |this, _, cx| this.prev_track(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_button(
                             "mini_play",
-                            play_label,
+                            play_icon,
                             true,
                             p,
                             |this, _, cx| this.toggle_play_pause(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_button(
                             "mini_next",
-                            "Next",
+                            MaterialIcon::SkipNext,
                             false,
                             p,
                             |this, _, cx| this.next_track(cx),
                             cx,
                         ))
-                        .child(pill_button(
+                        .child(icon_button(
                             "mini_expand",
-                            "Expand",
+                            MaterialIcon::Expand,
                             false,
                             p,
                             |this, window, cx| this.toggle_mini_mode(window, cx),
