@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, SharedString, Window,
-    actions, div, prelude::*, px, size,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, RetainAllImageCache,
+    SharedString, Window, actions, div, image_cache, prelude::*, px, size,
 };
 use pm_audio::{AudioEngine, AudioEvent};
 use pm_core::{
@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::components::{SliderState, TextInput, TextInputEvent};
+use crate::live_views::{PlaybackBarView, SpectrumView};
 use crate::state::{BackendMsg, DetailPage, EQ_PRESETS, NavTab};
 use crate::theme::{ThemePalette, next_theme_preset};
 use crate::views;
@@ -73,13 +74,16 @@ pub struct PineappleApp {
     pub(crate) cookie_input: Entity<TextInput>,
     pub(crate) scrobble_token_input: Entity<TextInput>,
 
-    pub(crate) seek_slider: SliderState,
-    pub(crate) volume_slider: SliderState,
+    pub(crate) artwork_cache: Entity<RetainAllImageCache>,
+    pub(crate) player_bar: Entity<PlaybackBarView>,
+    pub(crate) spectrum_view: Entity<SpectrumView>,
     pub(crate) eq_sliders: [SliderState; 10],
 
     pub(crate) queue: QueueState,
     pub(crate) snapshot: PlaybackSnapshot,
     pub(crate) lyrics: Option<(String, Lyrics)>,
+    last_lyric_active_idx: Option<usize>,
+    config_dirty_since: Option<Instant>,
 
     pub(crate) home_sections: Vec<HomeSection>,
     pub(crate) explore_data: Option<ExploreData>,
@@ -141,6 +145,12 @@ impl PineappleApp {
         snapshot.volume = config.audio.volume;
         snapshot.muted = config.audio.muted;
 
+        let artwork_cache = RetainAllImageCache::new(cx);
+        let app_weak = cx.weak_entity();
+        let bar_snapshot = snapshot.clone();
+        let player_bar = cx.new(|_| PlaybackBarView::new(app_weak, bar_snapshot, palette));
+        let spectrum_view = cx.new(|_| SpectrumView::new(palette));
+
         let app = Self {
             runtime,
             config_path,
@@ -159,12 +169,15 @@ impl PineappleApp {
             search_input,
             cookie_input,
             scrobble_token_input,
-            seek_slider: SliderState::new(),
-            volume_slider: SliderState::new(),
+            artwork_cache,
+            player_bar,
+            spectrum_view,
             eq_sliders: std::array::from_fn(|_| SliderState::new()),
             queue: QueueState::new(),
             snapshot,
             lyrics: None,
+            last_lyric_active_idx: None,
+            config_dirty_since: None,
             home_sections: Vec::new(),
             explore_data: None,
             search_results: None,
@@ -190,12 +203,10 @@ impl PineappleApp {
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            let mut tick_counter: u64 = 0;
+            let mut last_plugin_tick = Instant::now();
+            let mut interval = Duration::from_millis(60);
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                tick_counter = tick_counter.wrapping_add(1);
+                cx.background_executor().timer(interval).await;
 
                 let mut msgs = Vec::new();
                 while let Ok(msg) = backend_rx.try_recv() {
@@ -210,34 +221,64 @@ impl PineappleApp {
                     plugin_cmds.push(cmd);
                 }
 
-                let should_continue = this
+                let next_interval = this
                     .update(cx, |app, cx| {
-                        let mut dirty = false;
+                        let mut root_dirty = false;
+                        let mut live_dirty = false;
 
                         for msg in msgs {
                             app.handle_backend_msg(msg, cx);
-                            dirty = true;
+                            root_dirty = true;
+                            live_dirty = true;
                         }
                         for ev in audio_events {
                             app.handle_audio_event(ev, cx);
-                            dirty = true;
+                            root_dirty = true;
+                            live_dirty = true;
                         }
                         for cmd in plugin_cmds {
                             app.handle_plugin_command(cmd, cx);
-                            dirty = true;
+                            root_dirty = true;
+                            live_dirty = true;
                         }
 
                         let live_status = app.audio.status();
                         if live_status == PlaybackStatus::Playing {
-                            app.snapshot.position = app.audio.position();
+                            let pos = app.audio.position();
+                            app.snapshot.position = pos;
                             if let Some(dur) = app.audio.duration() {
                                 app.snapshot.duration = Some(dur);
                             }
-                            app.snapshot.spectrum = app.audio.spectrum();
-                            dirty = true;
+
+                            if !app.mini_mode {
+                                let dur = app.snapshot.duration;
+                                app.player_bar.update(cx, |bar, cx| {
+                                    bar.update_progress(pos, dur, cx);
+                                });
+
+                                if app.detail_page.is_none() && app.nav_tab == NavTab::Equalizer {
+                                    let spectrum = app.audio.spectrum();
+                                    app.snapshot.spectrum = spectrum;
+                                    let palette = app.palette;
+                                    app.spectrum_view.update(cx, |view, cx| {
+                                        view.update_spectrum(spectrum, palette, cx);
+                                    });
+                                } else if app.detail_page.is_none() && app.nav_tab == NavTab::Lyrics
+                                {
+                                    let active_idx = app
+                                        .lyrics
+                                        .as_ref()
+                                        .and_then(|(_, l)| l.active_line_at(pos));
+                                    if active_idx != app.last_lyric_active_idx {
+                                        app.last_lyric_active_idx = active_idx;
+                                        root_dirty = true;
+                                    }
+                                }
+                            }
 
                             // Dispatch PositionTick every ~400 ms to SponsorBlock / Scrobbler plugins.
-                            if tick_counter % 5 == 0 {
+                            if last_plugin_tick.elapsed() >= Duration::from_millis(400) {
+                                last_plugin_tick = Instant::now();
                                 app.dispatch_plugin_event(PluginEvent::PositionTick {
                                     position: app.snapshot.position,
                                     duration: app.snapshot.duration,
@@ -245,14 +286,26 @@ impl PineappleApp {
                             }
                         }
 
-                        if dirty {
+                        app.flush_config_if_due();
+
+                        if live_dirty {
+                            app.sync_live_views(cx);
+                        }
+                        if root_dirty {
                             cx.notify();
                         }
-                    })
-                    .is_ok();
 
-                if !should_continue {
-                    break;
+                        if live_status == PlaybackStatus::Playing && !app.mini_mode {
+                            Duration::from_millis(16)
+                        } else {
+                            Duration::from_millis(60)
+                        }
+                    })
+                    .ok();
+
+                match next_interval {
+                    Some(d) => interval = d,
+                    None => break,
                 }
             }
         })
@@ -459,7 +512,7 @@ impl PineappleApp {
     fn handle_plugin_command(&mut self, command: PluginCommand, cx: &mut Context<Self>) {
         match command {
             PluginCommand::SeekTo(pos) => {
-                self.seek_to(pos);
+                self.seek_to(pos, cx);
             }
             PluginCommand::SkipTrack | PluginCommand::NextTrack => {
                 self.next_track(cx);
@@ -476,7 +529,9 @@ impl PineappleApp {
                     .current_track()
                     .is_some_and(|t| t.video_id == video_id)
                 {
+                    let active_idx = lyrics.active_line_at(self.snapshot.position);
                     self.lyrics = Some((video_id, lyrics));
+                    self.last_lyric_active_idx = active_idx;
                 }
             }
             PluginCommand::Notify { title, body } => {
@@ -515,6 +570,7 @@ impl PineappleApp {
         }
         self.nav_tab = NavTab::Search;
         self.detail_page = None;
+        self.sync_live_views(cx);
         self.is_searching = true;
         let Some(client) = self.ytm.clone() else {
             self.is_searching = false;
@@ -624,13 +680,14 @@ impl PineappleApp {
             self.audio.stop();
             self.snapshot.status = PlaybackStatus::Stopped;
             self.snapshot.position = Duration::ZERO;
+            self.sync_live_views(cx);
             cx.notify();
         }
     }
 
     pub(crate) fn prev_track(&mut self, cx: &mut Context<Self>) {
         if self.snapshot.position > Duration::from_secs(4) {
-            self.seek_to(Duration::ZERO);
+            self.seek_to(Duration::ZERO, cx);
             return;
         }
         let prev = self.queue.previous().cloned();
@@ -646,6 +703,7 @@ impl PineappleApp {
         self.snapshot.position = Duration::ZERO;
         self.snapshot.duration = track.duration;
         self.lyrics = None;
+        self.last_lyric_active_idx = None;
 
         self.dispatch_plugin_event(PluginEvent::TrackChanged(track.clone()));
 
@@ -656,6 +714,7 @@ impl PineappleApp {
             if let Err(err) = self.audio.play_file(local_path, track.duration) {
                 self.status_banner = Some(format!("Local playback failed: {err}"));
             }
+            self.sync_live_views(cx);
             cx.notify();
             return;
         }
@@ -663,6 +722,7 @@ impl PineappleApp {
         let Some(client) = self.ytm.clone() else {
             self.snapshot.status = PlaybackStatus::Stopped;
             self.status_banner = Some("YouTube Music client is not ready yet".to_owned());
+            self.sync_live_views(cx);
             cx.notify();
             return;
         };
@@ -689,6 +749,7 @@ impl PineappleApp {
                 }
             }
         });
+        self.sync_live_views(cx);
         cx.notify();
     }
 
@@ -704,29 +765,36 @@ impl PineappleApp {
         }
     }
 
-    pub(crate) fn seek_to(&mut self, pos: Duration) {
+    pub(crate) fn seek_to(&mut self, pos: Duration, cx: &mut Context<Self>) {
         self.snapshot.position = pos;
         self.audio.seek(pos);
+        self.last_lyric_active_idx = self
+            .lyrics
+            .as_ref()
+            .and_then(|(_, l)| l.active_line_at(pos));
+        self.sync_live_views(cx);
     }
 
     pub(crate) fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
         let clamped = volume.clamp(0.0, 1.0);
         self.config.audio.volume = clamped;
         self.snapshot.volume = clamped;
+        self.audio.set_volume(clamped);
         if clamped > 0.0 && self.config.audio.muted {
             self.config.audio.muted = false;
             self.snapshot.muted = false;
+            self.audio.set_muted(false);
         }
-        self.audio.apply_config(&self.config.audio);
-        self.save_config();
-        cx.notify();
+        self.mark_config_dirty();
+        self.sync_live_views(cx);
     }
 
     pub(crate) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.config.audio.muted = !self.config.audio.muted;
         self.snapshot.muted = self.config.audio.muted;
-        self.audio.apply_config(&self.config.audio);
+        self.audio.set_muted(self.config.audio.muted);
         self.save_config();
+        self.sync_live_views(cx);
         cx.notify();
     }
 
@@ -734,6 +802,7 @@ impl PineappleApp {
         let next = !self.queue.shuffle();
         self.queue.set_shuffle(next);
         self.snapshot.shuffle = next;
+        self.sync_live_views(cx);
         cx.notify();
     }
 
@@ -741,6 +810,7 @@ impl PineappleApp {
         let next = self.queue.repeat().next();
         self.queue.set_repeat(next);
         self.snapshot.repeat = next;
+        self.sync_live_views(cx);
         cx.notify();
     }
 
@@ -802,9 +872,11 @@ impl PineappleApp {
         self.snapshot.status = PlaybackStatus::Loading;
         self.snapshot.position = Duration::ZERO;
         self.lyrics = None;
+        self.last_lyric_active_idx = None;
         if let Err(err) = self.audio.play_file(path, None) {
             self.status_banner = Some(format!("Playback error: {err}"));
         }
+        self.sync_live_views(cx);
         cx.notify();
     }
 
@@ -823,7 +895,7 @@ impl PineappleApp {
             self.config.audio.eq_enabled = true;
             self.config.audio.eq_gains_db[band] = gain_db.clamp(-12.0, 12.0);
             self.audio.apply_config(&self.config.audio);
-            self.save_config();
+            self.mark_config_dirty();
             cx.notify();
         }
     }
@@ -880,7 +952,60 @@ impl PineappleApp {
         self.scrobble_token_input
             .update(cx, |i, cx| i.set_palette(palette, cx));
         self.save_config();
+        self.sync_live_views(cx);
         cx.notify();
+    }
+
+    pub(crate) fn select_nav_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        self.nav_tab = tab;
+        self.detail_page = None;
+        if tab == NavTab::Lyrics {
+            self.last_lyric_active_idx = self
+                .lyrics
+                .as_ref()
+                .and_then(|(_, l)| l.active_line_at(self.snapshot.position));
+        } else if tab == NavTab::Equalizer {
+            self.snapshot.spectrum = self.audio.spectrum();
+        }
+        self.sync_live_views(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue.clear();
+        self.audio.stop();
+        self.snapshot.track = None;
+        self.snapshot.status = PlaybackStatus::Stopped;
+        self.snapshot.position = Duration::ZERO;
+        self.snapshot.spectrum = [0.0; 16];
+        self.sync_live_views(cx);
+        cx.notify();
+    }
+
+    fn sync_live_views(&self, cx: &mut Context<Self>) {
+        let snapshot = self.snapshot.clone();
+        let palette = self.palette;
+        let lyrics_active = self.nav_tab == NavTab::Lyrics && self.detail_page.is_none();
+        self.player_bar.update(cx, |bar, cx| {
+            bar.sync(snapshot, palette, lyrics_active, cx);
+        });
+        let spectrum = self.snapshot.spectrum;
+        self.spectrum_view.update(cx, |view, cx| {
+            view.update_spectrum(spectrum, palette, cx);
+        });
+    }
+
+    fn mark_config_dirty(&mut self) {
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    fn flush_config_if_due(&mut self) {
+        if let Some(dirty_at) = self.config_dirty_since
+            && dirty_at.elapsed() >= Duration::from_millis(400)
+        {
+            self.config_dirty_since = None;
+            self.save_config();
+        }
     }
 
     pub(crate) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
@@ -956,6 +1081,7 @@ impl PineappleApp {
         } else {
             window.resize(size(px(1180.0), px(760.0)));
         }
+        self.sync_live_views(cx);
         cx.notify();
     }
 
@@ -986,7 +1112,18 @@ impl PineappleApp {
     }
 
     fn action_quit(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.config_dirty_since.take().is_some() {
+            self.save_config();
+        }
         cx.quit();
+    }
+}
+
+impl Drop for PineappleApp {
+    fn drop(&mut self) {
+        if self.config_dirty_since.take().is_some() {
+            self.save_config();
+        }
     }
 }
 
@@ -1009,41 +1146,45 @@ impl Render for PineappleApp {
             .bg(p.bg)
             .text_color(p.text);
 
-        if self.mini_mode {
-            return root.child(views::render_mini_player(self, window, cx));
-        }
+        let body = if self.mini_mode {
+            root.child(views::render_mini_player(self, window, cx))
+        } else {
+            root.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .child(views::render_sidebar(self, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(views::render_topbar(self, cx))
+                            .when_some(self.status_banner.clone(), |el, banner| {
+                                el.child(
+                                    div()
+                                        .px_5()
+                                        .py_2()
+                                        .bg(p.accent_soft)
+                                        .border_b_1()
+                                        .border_color(p.border)
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(SharedString::from(banner)),
+                                )
+                            })
+                            .child(views::render_main_content(self, cx)),
+                    ),
+            )
+            .child(self.player_bar.clone())
+        };
 
-        root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_row()
-                .child(views::render_sidebar(self, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .child(views::render_topbar(self, cx))
-                        .when_some(self.status_banner.clone(), |el, banner| {
-                            el.child(
-                                div()
-                                    .px_5()
-                                    .py_2()
-                                    .bg(p.accent_soft)
-                                    .border_b_1()
-                                    .border_color(p.border)
-                                    .text_xs()
-                                    .text_color(p.text)
-                                    .child(SharedString::from(banner)),
-                            )
-                        })
-                        .child(views::render_main_content(self, cx)),
-                ),
-        )
-        .child(views::render_player_bar(self, cx))
+        image_cache(self.artwork_cache.clone())
+            .size_full()
+            .child(body)
     }
 }

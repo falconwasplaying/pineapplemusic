@@ -3,13 +3,10 @@
 use gpui::{
     AnyElement, Context, CursorStyle, Div, ElementId, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
-    img, prelude::FluentBuilder, px, relative,
+    img, prelude::FluentBuilder, px,
 };
 use pm_core::config::EQ_BAND_FREQUENCIES_HZ;
-use pm_core::{
-    AlbumSummary, ArtistSummary, PlaybackStatus, PlaylistSummary, RepeatMode, Track,
-    format_duration,
-};
+use pm_core::{AlbumSummary, ArtistSummary, PlaybackStatus, PlaylistSummary, Track};
 
 use crate::app::PineappleApp;
 use crate::components::horizontal_slider;
@@ -26,14 +23,14 @@ const QUICK_SEARCH_TOPICS: &[&str] = &[
     "City Pop",
 ];
 
-fn action_pill(
+fn action_pill<V: 'static>(
     id: impl Into<ElementId>,
     icon: Option<MaterialIcon>,
     label: Option<SharedString>,
     active: bool,
     p: ThemePalette,
-    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
-    cx: &mut Context<PineappleApp>,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
 ) -> impl IntoElement {
     let bg = if active { p.accent } else { p.surface };
     let fg = if active { p.bg } else { p.text };
@@ -73,41 +70,41 @@ fn action_pill(
     el
 }
 
-fn pill_button(
+fn pill_button<V: 'static>(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
     p: ThemePalette,
-    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
-    cx: &mut Context<PineappleApp>,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
 ) -> impl IntoElement {
     action_pill(id, None, Some(label.into()), active, p, on_click, cx)
 }
 
-fn icon_pill(
+fn icon_pill<V: 'static>(
     id: impl Into<ElementId>,
     icon: MaterialIcon,
     label: impl Into<SharedString>,
     active: bool,
     p: ThemePalette,
-    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
-    cx: &mut Context<PineappleApp>,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
 ) -> impl IntoElement {
     action_pill(id, Some(icon), Some(label.into()), active, p, on_click, cx)
 }
 
-fn icon_button(
+pub(crate) fn icon_button<V: 'static>(
     id: impl Into<ElementId>,
     icon: MaterialIcon,
     active: bool,
     p: ThemePalette,
-    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
-    cx: &mut Context<PineappleApp>,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
 ) -> impl IntoElement {
     action_pill(id, Some(icon), None, active, p, on_click, cx)
 }
 
-fn artwork(url: Option<&str>, size_px: f32, p: ThemePalette) -> AnyElement {
+pub(crate) fn artwork(url: Option<&str>, size_px: f32, p: ThemePalette) -> AnyElement {
     if let Some(src) = url.filter(|u| !u.is_empty()) {
         img(src.to_owned())
             .size(px(size_px))
@@ -393,9 +390,7 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |s| if active { s } else { s.bg(p.surface) })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.nav_tab = tab;
-                    this.detail_page = None;
-                    cx.notify();
+                    this.select_nav_tab(tab, cx);
                 }))
                 .child(material_icon(tab.icon(active), 18.0, icon_color))
                 .child(
@@ -1060,11 +1055,7 @@ fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                             false,
                             p,
                             |this, _, cx| {
-                                this.queue.clear();
-                                this.audio.stop();
-                                this.snapshot.track = None;
-                                this.snapshot.status = PlaybackStatus::Stopped;
-                                cx.notify();
+                                this.clear_queue(cx);
                             },
                             cx,
                         )),
@@ -1206,7 +1197,7 @@ fn render_lyrics_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
                     .cursor(CursorStyle::PointingHand)
                     .hover(move |s| s.bg(p.surface))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.seek_to(start);
+                        this.seek_to(start, cx);
                         cx.notify();
                     }))
                     .child(
@@ -1330,7 +1321,6 @@ fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
 fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
     let audio_cfg = &app.config.audio;
-    let spectrum = app.snapshot.spectrum;
 
     let mut presets_row = div().flex().flex_row().flex_wrap().gap_2();
     for (idx, preset) in EQ_PRESETS.iter().enumerate() {
@@ -1503,22 +1493,7 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
                 .flex_col()
                 .gap_3()
                 .child(section_heading("Live Spectrum Visualizer", p))
-                .child(
-                    div()
-                        .h(px(96.))
-                        .flex()
-                        .flex_row()
-                        .items_end()
-                        .gap_1p5()
-                        .children(spectrum.into_iter().map(|level| {
-                            let pct = level.clamp(0.05, 1.0);
-                            div()
-                                .flex_1()
-                                .h(relative(pct))
-                                .rounded_t_sm()
-                                .bg(p.accent)
-                        })),
-                ),
+                .child(app.spectrum_view.clone()),
         )
 }
 
@@ -1721,239 +1696,6 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                             cx,
                         )),
                 ),
-        )
-}
-
-pub fn render_player_bar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
-    let p = app.palette;
-    let track = app.snapshot.track.as_ref();
-    let title = track
-        .map(|t| t.title.clone())
-        .unwrap_or_else(|| "Nothing playing".to_owned());
-    let artist = track
-        .map(|t| t.artists_display())
-        .unwrap_or_else(|| "Search or pick a song to start".to_owned());
-    let thumb = track.and_then(|t| t.best_thumbnail().map(|th| th.url.as_str()));
-
-    let total_secs = app
-        .snapshot
-        .duration
-        .map(|d| d.as_secs_f32())
-        .unwrap_or(0.0);
-    let pos_secs = app.snapshot.position.as_secs_f32();
-    let progress = if total_secs > 0.0 {
-        (pos_secs / total_secs).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let play_icon = match app.snapshot.status {
-        PlaybackStatus::Playing => MaterialIcon::Pause,
-        PlaybackStatus::Loading => MaterialIcon::Refresh,
-        PlaybackStatus::Paused | PlaybackStatus::Stopped => MaterialIcon::Play,
-    };
-    let repeat_icon = match app.snapshot.repeat {
-        RepeatMode::One => MaterialIcon::RepeatOne,
-        RepeatMode::Off | RepeatMode::All => MaterialIcon::Repeat,
-    };
-
-    let app_for_seek = cx.entity();
-    let seek_total = app.snapshot.duration;
-    let app_for_vol = cx.entity();
-
-    div()
-        .h(px(92.))
-        .flex_shrink_0()
-        .px_5()
-        .py_2p5()
-        .bg(p.player_bar)
-        .border_t_1()
-        .border_color(p.border)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_4()
-        .child(
-            div()
-                .w(px(260.))
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(artwork(thumb, 54.0, p))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .truncate()
-                                .child(SharedString::from(title)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .truncate()
-                                .child(SharedString::from(artist)),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(icon_button(
-                            "bar_shuffle",
-                            MaterialIcon::Shuffle,
-                            app.snapshot.shuffle,
-                            p,
-                            |this, _, cx| this.toggle_shuffle(cx),
-                            cx,
-                        ))
-                        .child(icon_button(
-                            "bar_prev",
-                            MaterialIcon::SkipPrev,
-                            false,
-                            p,
-                            |this, _, cx| this.prev_track(cx),
-                            cx,
-                        ))
-                        .child(icon_button(
-                            "bar_play",
-                            play_icon,
-                            true,
-                            p,
-                            |this, _, cx| this.toggle_play_pause(cx),
-                            cx,
-                        ))
-                        .child(icon_button(
-                            "bar_next",
-                            MaterialIcon::SkipNext,
-                            false,
-                            p,
-                            |this, _, cx| this.next_track(cx),
-                            cx,
-                        ))
-                        .child(icon_button(
-                            "bar_repeat",
-                            repeat_icon,
-                            app.snapshot.repeat != RepeatMode::Off,
-                            p,
-                            |this, _, cx| this.cycle_repeat(cx),
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(560.))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(40.))
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .text_right()
-                                .child(SharedString::from(format_duration(app.snapshot.position))),
-                        )
-                        .child(div().flex_1().child(horizontal_slider(
-                            "bar_seek_slider",
-                            app.seek_slider.clone(),
-                            progress,
-                            p,
-                            move |ratio, _, cx| {
-                                if let Some(total) = seek_total {
-                                    let target = total.mul_f32(ratio.clamp(0.0, 1.0));
-                                    app_for_seek.update(cx, |this, cx| {
-                                        this.seek_to(target);
-                                        cx.notify();
-                                    });
-                                }
-                            },
-                        )))
-                        .child(
-                            div()
-                                .w(px(40.))
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(SharedString::from(
-                                    app.snapshot
-                                        .duration
-                                        .map(format_duration)
-                                        .unwrap_or_else(|| "--:--".to_owned()),
-                                )),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .w(px(230.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(icon_button(
-                    "bar_mute",
-                    if app.snapshot.muted {
-                        MaterialIcon::VolumeOff
-                    } else {
-                        MaterialIcon::VolumeUp
-                    },
-                    app.snapshot.muted,
-                    p,
-                    |this, _, cx| this.toggle_mute(cx),
-                    cx,
-                ))
-                .child(div().flex_1().child(horizontal_slider(
-                    "bar_volume_slider",
-                    app.volume_slider.clone(),
-                    if app.snapshot.muted {
-                        0.0
-                    } else {
-                        app.snapshot.volume
-                    },
-                    p,
-                    move |ratio, _, cx| {
-                        app_for_vol.update(cx, |this, cx| {
-                            this.set_volume(ratio, cx);
-                        });
-                    },
-                )))
-                .child(icon_button(
-                    "bar_lyrics",
-                    if app.nav_tab == NavTab::Lyrics {
-                        MaterialIcon::LyricsFilled
-                    } else {
-                        MaterialIcon::Lyrics
-                    },
-                    app.nav_tab == NavTab::Lyrics,
-                    p,
-                    |this, _, cx| {
-                        this.nav_tab = NavTab::Lyrics;
-                        this.detail_page = None;
-                        cx.notify();
-                    },
-                    cx,
-                )),
         )
 }
 

@@ -4,6 +4,7 @@ mod app;
 mod components;
 mod http_client;
 mod icons;
+mod live_views;
 mod state;
 mod theme;
 mod views;

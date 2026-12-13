@@ -12,7 +12,7 @@ pub const THEME_PRESETS: &[&str] = &[
 ];
 
 /// Color tokens used across all GPUI surfaces and controls.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemePalette {
     pub name: &'static str,
     pub bg: Rgba,
