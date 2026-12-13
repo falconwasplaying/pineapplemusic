@@ -978,7 +978,7 @@ impl PineappleApp {
     }
 
     fn action_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.search_input.focus_handle(cx));
+        window.focus(&self.search_input.focus_handle(cx), cx);
     }
 
     fn action_toggle_mute(&mut self, _: &ToggleMute, _: &mut Window, cx: &mut Context<Self>) {

@@ -11,8 +11,9 @@ mod views;
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
 };
+use gpui_platform::application;
 use pm_core::{AppConfig, PluginHost};
 use pm_plugins::register_builtin_plugins;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -56,7 +57,7 @@ fn main() {
     let mut runtime_opt = Some(runtime);
     let mut plugin_cmd_rx_opt = Some(plugin_cmd_rx);
 
-    Application::new()
+    application()
         .with_assets(MaterialAssetSource)
         .with_http_client(ReqwestHttpClient::new(rt_handle))
         .run(move |cx| {
@@ -70,35 +71,32 @@ fn main() {
             let lyrics = lyrics_plugin.clone();
             let cfg = config.clone();
             let cfg_path = config_path.clone();
+            let media_controls = media_controls.clone();
 
-            let window = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some("Pineapple Music".into()),
-                            ..Default::default()
-                        }),
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Pineapple Music".into()),
                         ..Default::default()
-                    },
-                    move |_window, cx| {
-                        cx.new(|cx| {
-                            PineappleApp::new(rt, cfg_path, cfg, host, lyrics, cmd_rx, cx)
-                        })
-                    },
-                )
-                .expect("failed to open main window");
-
-            window
-                .update(cx, |view, window, cx| {
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
                     if let Ok(handle) = HasWindowHandle::window_handle(window) {
                         if let RawWindowHandle::Win32(win32) = handle.as_raw() {
                             media_controls.set_window_hwnd(win32.hwnd.get());
                         }
                     }
-                    window.focus(&view.focus_handle);
-                    cx.activate(true);
-                })
-                .expect("failed to configure main window");
+                    let app = cx.new(|cx| {
+                        PineappleApp::new(rt, cfg_path, cfg, host, lyrics, cmd_rx, cx)
+                    });
+                    let focus_handle = app.read(cx).focus_handle.clone();
+                    window.focus(&focus_handle, cx);
+                    app
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
         });
 }

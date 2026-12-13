@@ -3,6 +3,8 @@ name = "pm-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "pineapplemusic"
@@ -11,7 +13,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 futures = "0.3"
-gpui = "0.2.2"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
 md-icons = "0.4.0"
 pm-audio = { path = "../pm-audio" }
 pm-core = { path = "../pm-core" }
