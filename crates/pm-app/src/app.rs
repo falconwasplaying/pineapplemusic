@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, RetainAllImageCache,
-    SharedString, Window, actions, div, image_cache, prelude::*, px, size,
+    ScrollHandle, Window, actions, deferred, div, image_cache, point, prelude::*, px, size,
 };
 use pm_audio::{AudioEngine, AudioEvent};
 use pm_core::{
@@ -69,6 +69,9 @@ pub struct PineappleApp {
     pub(crate) nav_tab: NavTab,
     pub(crate) detail_page: Option<DetailPage>,
     pub(crate) sidebar_collapsed: bool,
+    pub(crate) menu_open: bool,
+    pub(crate) header_scrolled: bool,
+    pub(crate) main_scroll_handle: ScrollHandle,
     pub(crate) now_playing_open: bool,
     pub(crate) watch_tab: WatchTab,
     pub(crate) mini_mode: bool,
@@ -172,6 +175,9 @@ impl PineappleApp {
             nav_tab: NavTab::Home,
             detail_page: None,
             sidebar_collapsed: false,
+            menu_open: false,
+            header_scrolled: false,
+            main_scroll_handle: ScrollHandle::new(),
             now_playing_open: false,
             watch_tab: WatchTab::UpNext,
             mini_mode: false,
@@ -306,6 +312,13 @@ impl PineappleApp {
 
                         app.flush_config_if_due();
 
+                        let scrolled = !app.now_playing_open
+                            && app.main_scroll_handle.offset().y < px(-4.0);
+                        if scrolled != app.header_scrolled {
+                            app.header_scrolled = scrolled;
+                            root_dirty = true;
+                        }
+
                         if live_dirty {
                             app.sync_live_views(cx);
                         }
@@ -396,6 +409,8 @@ impl PineappleApp {
             }
             BackendMsg::DetailLoaded(Ok(detail)) => {
                 self.is_loading_feed = false;
+                self.menu_open = false;
+                self.reset_main_scroll();
                 self.detail_page = Some(detail);
             }
             BackendMsg::DetailLoaded(Err(err)) => {
@@ -591,6 +606,8 @@ impl PineappleApp {
         self.nav_tab = NavTab::Search;
         self.detail_page = None;
         self.now_playing_open = false;
+        self.menu_open = false;
+        self.reset_main_scroll();
         self.sync_live_views(cx);
         self.is_searching = true;
         let Some(client) = self.ytm.clone() else {
@@ -977,10 +994,37 @@ impl PineappleApp {
         cx.notify();
     }
 
+    pub(crate) fn reset_main_scroll(&mut self) {
+        self.main_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.header_scrolled = false;
+    }
+
+    pub(crate) fn sync_header_scrolled(&mut self, cx: &mut Context<Self>) {
+        let scrolled = !self.now_playing_open && self.main_scroll_handle.offset().y < px(-4.0);
+        if scrolled != self.header_scrolled {
+            self.header_scrolled = scrolled;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = !self.menu_open;
+        cx.notify();
+    }
+
+    pub(crate) fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu_open {
+            self.menu_open = false;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn select_nav_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
         self.nav_tab = tab;
         self.detail_page = None;
         self.now_playing_open = false;
+        self.menu_open = false;
+        self.reset_main_scroll();
         if tab == NavTab::Lyrics {
             self.last_lyric_active_idx = self
                 .lyrics
@@ -995,11 +1039,13 @@ impl PineappleApp {
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.menu_open = false;
         cx.notify();
     }
 
     pub(crate) fn toggle_now_playing(&mut self, cx: &mut Context<Self>) {
         self.now_playing_open = !self.now_playing_open;
+        self.menu_open = false;
         if self.now_playing_open && self.watch_tab == WatchTab::Lyrics {
             self.last_lyric_active_idx = self
                 .lyrics
@@ -1157,6 +1203,7 @@ impl PineappleApp {
 
     pub(crate) fn toggle_mini_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mini_mode = !self.mini_mode;
+        self.menu_open = false;
         if self.mini_mode {
             window.resize(size(px(520.0), px(140.0)));
         } else {
@@ -1230,38 +1277,48 @@ impl Render for PineappleApp {
         let body = if self.mini_mode {
             root.child(views::render_mini_player(self, window, cx))
         } else {
-            root.child(views::render_topbar(self, cx))
+            let mut workspace = div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .w(px(if self.sidebar_collapsed { 72.0 } else { 240.0 }))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .when(!self.sidebar_collapsed, |el| el.bg(p.sidebar))
+                        .child(div().h(px(64.)).flex_shrink_0())
+                        .child(views::render_sidebar(self, cx)),
+                )
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .min_h_0()
+                        .h_full()
                         .flex()
-                        .flex_row()
-                        .child(views::render_sidebar(self, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .flex()
-                                .flex_col()
-                                .when_some(self.status_banner.clone(), |el, banner| {
-                                    el.child(
-                                        div()
-                                            .px_6()
-                                            .py_2()
-                                            .bg(p.accent_soft)
-                                            .border_b_1()
-                                            .border_color(p.border)
-                                            .text_xs()
-                                            .text_color(p.text)
-                                            .child(SharedString::from(banner)),
-                                    )
-                                })
-                                .child(views::render_main_content(self, cx)),
-                        ),
+                        .flex_col()
+                        .child(views::render_main_content(self, cx)),
                 )
-                .child(self.player_bar.clone())
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(64.))
+                        .child(views::render_topbar(self, cx)),
+                );
+
+            if self.menu_open {
+                workspace = workspace.child(deferred(views::render_menu_overlay(self, cx)).with_priority(10));
+            }
+
+            root.child(workspace).child(self.player_bar.clone())
         };
 
         image_cache(self.artwork_cache.clone())

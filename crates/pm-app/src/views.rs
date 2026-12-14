@@ -4,7 +4,7 @@
 use gpui::{
     AnyElement, Context, CursorStyle, Div, ElementId, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
-    img, prelude::FluentBuilder, px, rgb,
+    img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px, rgb, rgba,
 };
 use pm_core::config::EQ_BAND_FREQUENCIES_HZ;
 use pm_core::{
@@ -18,16 +18,17 @@ use crate::state::{DetailPage, EQ_PRESETS, NavTab, WatchTab};
 use crate::theme::{THEME_PRESETS, ThemePalette};
 
 const QUICK_SEARCH_TOPICS: &[&str] = &[
-    "Focus",
-    "Relax",
+    "Podcasts",
+    "Workout",
     "Feel good",
     "Energize",
-    "Lo-Fi Beats",
-    "Synthwave",
-    "City Pop",
-    "Acoustic Chill",
-    "Workout",
+    "Relax",
+    "Romance",
     "Party",
+    "Commute",
+    "Sad",
+    "Focus",
+    "Sleep",
 ];
 
 const MOOD_ACCENTS: &[u32] = &[
@@ -127,9 +128,9 @@ fn chip_pill(
         .h(px(34.))
         .px_3p5()
         .rounded_lg()
-        .bg(p.surface)
+        .bg(rgba(0xffffff18))
         .border_1()
-        .border_color(p.border)
+        .border_color(rgba(0xffffff1c))
         .flex()
         .items_center()
         .justify_center()
@@ -137,7 +138,7 @@ fn chip_pill(
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(p.text)
         .cursor(CursorStyle::PointingHand)
-        .hover(move |s| s.bg(p.surface_hover))
+        .hover(|s| s.bg(rgba(0xffffff28)))
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
         .child(label.into())
 }
@@ -199,7 +200,7 @@ pub(crate) fn artwork(url: Option<&str>, size_px: f32, radius_px: f32, p: ThemeP
 
 fn section_heading(title: impl Into<SharedString>, p: ThemePalette) -> Div {
     div()
-        .text_xl()
+        .text_2xl()
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(p.text)
         .child(title.into())
@@ -409,7 +410,7 @@ fn render_shelf_card(
     on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
     cx: &mut Context<PineappleApp>,
 ) -> impl IntoElement {
-    let art_size = 160.0;
+    let art_size = 152.0;
     let radius = if circular { art_size * 0.5 } else { 6.0 };
 
     div()
@@ -540,20 +541,20 @@ fn render_carousel_shelf(
     p: ThemePalette,
     cx: &mut Context<PineappleApp>,
 ) -> Div {
-    const PAGE_SIZE: usize = 5;
+    let page_size: usize = if app.sidebar_collapsed { 6 } else { 5 };
     let total = cards.len();
     let offset = app
         .shelf_offsets
         .get(shelf_key)
         .copied()
         .unwrap_or(0)
-        .min(total.saturating_sub(PAGE_SIZE));
+        .min(total.saturating_sub(page_size));
     let can_prev = offset > 0;
-    let can_next = offset + PAGE_SIZE < total;
+    let can_next = offset + page_size < total;
 
     let key_prev = shelf_key.to_owned();
     let key_next = shelf_key.to_owned();
-    let controls = if total > PAGE_SIZE {
+    let controls = if total > page_size {
         Some(
             div()
                 .flex()
@@ -566,7 +567,7 @@ fn render_carousel_shelf(
                     can_prev,
                     p,
                     move |this, _, cx| {
-                        this.page_shelf(key_prev.clone(), -(PAGE_SIZE as isize), total, PAGE_SIZE, cx)
+                        this.page_shelf(key_prev.clone(), -(page_size as isize), total, page_size, cx)
                     },
                     cx,
                 ))
@@ -576,7 +577,7 @@ fn render_carousel_shelf(
                     can_next,
                     p,
                     move |this, _, cx| {
-                        this.page_shelf(key_next.clone(), PAGE_SIZE as isize, total, PAGE_SIZE, cx)
+                        this.page_shelf(key_next.clone(), page_size as isize, total, page_size, cx)
                     },
                     cx,
                 ))
@@ -586,7 +587,7 @@ fn render_carousel_shelf(
         None
     };
 
-    let visible_cards = cards.into_iter().skip(offset).take(PAGE_SIZE);
+    let visible_cards = cards.into_iter().skip(offset).take(page_size);
     div()
         .flex()
         .flex_col()
@@ -602,18 +603,22 @@ fn render_carousel_shelf(
         )
 }
 
-/// Top `64px` YouTube Music header spanning above the sidebar and main workspace.
+/// Top `64px` YouTube Music header: transparent at scroll top, solid `#030303` + hairline when scrolled.
 pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
     let is_authed = app.ytm.as_ref().is_some_and(|y| y.is_authenticated());
-    let brand_w = if app.sidebar_collapsed { 156.0 } else { 240.0 };
+    let collapsed = app.sidebar_collapsed;
+    let solid_topbar = app.header_scrolled || app.now_playing_open;
+    let brand_w = if collapsed { 160.0 } else { 240.0 };
+    let search_pad_left = if collapsed { 8.0 } else { 48.0 };
 
     div()
         .h(px(64.))
+        .w_full()
         .flex_shrink_0()
-        .bg(p.bg)
-        .border_b_1()
-        .border_color(p.border)
+        .when(solid_topbar, |el| {
+            el.bg(p.bg).border_b_1().border_color(p.border)
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -621,8 +626,11 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
         .child(
             div()
                 .w(px(brand_w))
+                .h_full()
                 .flex_shrink_0()
-                .px_4()
+                .when(!collapsed && !solid_topbar, |el| el.bg(p.sidebar))
+                .pl(px(16.))
+                .pr_4()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -631,7 +639,7 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                     "topbar_menu",
                     MaterialIcon::Menu,
                     22.0,
-                    38.0,
+                    40.0,
                     false,
                     p,
                     |this, _, cx| this.toggle_sidebar(cx),
@@ -643,20 +651,20 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .cursor(CursorStyle::PointingHand)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.select_nav_tab(NavTab::Home, cx);
                         }))
                         .child(
                             div()
-                                .size(px(28.))
+                                .size(px(26.))
                                 .rounded_full()
                                 .bg(p.accent)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(material_icon(MaterialIcon::Play, 16.0, rgb(0xffffff))),
+                                .child(material_icon(MaterialIcon::Play, 15.0, rgb(0xffffff))),
                         )
                         .child(
                             div()
@@ -668,86 +676,86 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                 ),
         )
         .child(
-            div().flex_1().px_6().flex().flex_row().items_center().child(
-                div()
-                    .w_full()
-                    .max_w(px(480.))
-                    .h(px(40.))
-                    .px_3p5()
-                    .rounded_lg()
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .id("topbar_search_icon")
-                            .cursor(CursorStyle::PointingHand)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let query = this.search_input.read(cx).text().to_owned();
-                                this.submit_search(query, cx);
-                            }))
-                            .child(material_icon(
-                                if app.is_searching {
-                                    MaterialIcon::Refresh
-                                } else {
-                                    MaterialIcon::Search
-                                },
-                                18.0,
-                                p.text_muted,
-                            )),
-                    )
-                    .child(div().flex_1().min_w_0().child(app.search_input.clone())),
-            ),
+            div()
+                .flex_1()
+                .min_w_0()
+                .pl(px(search_pad_left))
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(480.))
+                        .h(px(40.))
+                        .px_3p5()
+                        .rounded_lg()
+                        .bg(rgba(0xffffff16))
+                        .border_1()
+                        .border_color(rgba(0xffffff20))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .id("topbar_search_icon")
+                                .cursor(CursorStyle::PointingHand)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let query = this.search_input.read(cx).text().to_owned();
+                                    this.submit_search(query, cx);
+                                }))
+                                .child(material_icon(
+                                    if app.is_searching {
+                                        MaterialIcon::Refresh
+                                    } else {
+                                        MaterialIcon::Search
+                                    },
+                                    18.0,
+                                    p.text_muted,
+                                )),
+                        )
+                        .child(div().flex_1().min_w_0().child(app.search_input.clone())),
+                ),
         )
         .child(
             div()
-                .px_5()
+                .pr_5()
+                .pl_4()
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
                 .child(ghost_icon_btn(
-                    "topbar_refresh",
-                    MaterialIcon::Refresh,
+                    "topbar_eq",
+                    MaterialIcon::Equalizer,
                     20.0,
-                    36.0,
-                    false,
+                    38.0,
+                    !app.now_playing_open
+                        && app.detail_page.is_none()
+                        && app.nav_tab == NavTab::Equalizer,
                     p,
-                    |this, _, cx| {
-                        this.load_home();
-                        this.load_explore();
-                        cx.notify();
-                    },
+                    |this, _, cx| this.select_nav_tab(NavTab::Equalizer, cx),
                     cx,
                 ))
                 .child(ghost_icon_btn(
-                    "topbar_theme",
-                    MaterialIcon::Palette,
+                    "topbar_more",
+                    MaterialIcon::MoreVert,
                     20.0,
-                    36.0,
-                    false,
+                    38.0,
+                    app.menu_open,
                     p,
-                    |this, _, cx| this.cycle_theme(cx),
-                    cx,
-                ))
-                .child(ghost_icon_btn(
-                    "topbar_mini",
-                    MaterialIcon::MiniPlayer,
-                    20.0,
-                    36.0,
-                    false,
-                    p,
-                    |this, window, cx| this.toggle_mini_mode(window, cx),
+                    |this, _, cx| this.toggle_menu(cx),
                     cx,
                 ))
                 .child(pill_btn(
                     "topbar_account",
-                    Some(MaterialIcon::Person),
+                    if is_authed {
+                        Some(MaterialIcon::Person)
+                    } else {
+                        None
+                    },
                     Some(SharedString::from(if is_authed {
                         "Signed in"
                     } else {
@@ -762,6 +770,38 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
         )
 }
 
+fn render_collapsed_tile(
+    id: impl Into<ElementId>,
+    icon: MaterialIcon,
+    label: &'static str,
+    active: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .w(px(60.))
+        .py_2p5()
+        .rounded_lg()
+        .bg(if active {
+            rgba(0xffffff14)
+        } else {
+            rgba(0x00000000)
+        })
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |s| if active { s } else { s.bg(rgba(0xffffff0e)) })
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .child(material_icon(icon, 20.0, p.text))
+        .child(div().text_xs().text_color(p.text).child(label))
+        .into_any_element()
+}
+
 fn render_sidebar_row(
     tab: NavTab,
     active: bool,
@@ -769,47 +809,36 @@ fn render_sidebar_row(
     p: ThemePalette,
     cx: &mut Context<PineappleApp>,
 ) -> AnyElement {
-    let icon_color = if active { p.text } else { p.text_muted };
-
     if collapsed {
-        return div()
-            .id(SharedString::from(format!("nav_{}", tab.id_key())))
-            .w(px(60.))
-            .py_2p5()
-            .rounded_lg()
-            .bg(if active { p.surface_active } else { p.sidebar })
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .cursor(CursorStyle::PointingHand)
-            .hover(move |s| if active { s } else { s.bg(p.surface) })
-            .on_click(cx.listener(move |this, _, _, cx| this.select_nav_tab(tab, cx)))
-            .child(material_icon(tab.icon(active), 20.0, icon_color))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(if active { p.text } else { p.text_muted })
-                    .child(tab.short_label()),
-            )
-            .into_any_element();
+        return render_collapsed_tile(
+            SharedString::from(format!("nav_{}", tab.id_key())),
+            tab.icon(active),
+            tab.short_label(),
+            active,
+            p,
+            move |this, _, cx| this.select_nav_tab(tab, cx),
+            cx,
+        );
     }
 
     div()
         .id(SharedString::from(format!("nav_{}", tab.id_key())))
-        .h(px(44.))
-        .px_3()
+        .h(px(46.))
+        .px_3p5()
         .rounded_lg()
-        .bg(if active { p.surface_active } else { p.sidebar })
+        .bg(if active {
+            rgba(0xffffff16)
+        } else {
+            rgba(0x00000000)
+        })
         .flex()
         .flex_row()
         .items_center()
         .gap_4()
         .cursor(CursorStyle::PointingHand)
-        .hover(move |s| if active { s } else { s.bg(p.surface) })
+        .hover(move |s| if active { s } else { s.bg(rgba(0xffffff0c)) })
         .on_click(cx.listener(move |this, _, _, cx| this.select_nav_tab(tab, cx)))
-        .child(material_icon(tab.icon(active), 20.0, icon_color))
+        .child(material_icon(tab.icon(active), 20.0, p.text))
         .child(
             div()
                 .text_sm()
@@ -818,21 +847,17 @@ fn render_sidebar_row(
                 } else {
                     gpui::FontWeight::MEDIUM
                 })
-                .text_color(if active { p.text } else { p.text_muted })
+                .text_color(p.text)
                 .child(tab.label()),
         )
         .into_any_element()
 }
 
-/// Collapsible YouTube Music sidebar (`240px` expanded or `72px` mini icon rail).
+/// Collapsible YouTube Music sidebar (`240px` bordered guide or `72px` borderless mini rail).
 pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
     let collapsed = app.sidebar_collapsed;
-    let enabled_plugins = app
-        .plugins_state
-        .iter()
-        .filter(|(_, enabled)| *enabled)
-        .count();
+    let is_authed = app.ytm.as_ref().is_some_and(|y| y.is_authenticated());
 
     let mut primary_list = div().flex().flex_col().gap_0p5();
     if collapsed {
@@ -843,95 +868,217 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
         primary_list = primary_list.child(render_sidebar_row(tab, active, collapsed, p, cx));
     }
 
-    let mut util_list = div().flex().flex_col().gap_0p5();
     if collapsed {
-        util_list = util_list.items_center();
-    }
-    for tab in NavTab::UTILITIES {
-        let active = !app.now_playing_open && app.detail_page.is_none() && app.nav_tab == tab;
-        util_list = util_list.child(render_sidebar_row(tab, active, collapsed, p, cx));
+        return div()
+            .w(px(72.))
+            .flex_1()
+            .min_h_0()
+            .bg(p.sidebar)
+            .px(px(6.))
+            .py_2()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(primary_list)
+            .child(render_collapsed_tile(
+                "nav_collapsed_signin",
+                MaterialIcon::Person,
+                if is_authed { "Account" } else { "Sign in" },
+                !app.now_playing_open
+                    && app.detail_page.is_none()
+                    && app.nav_tab == NavTab::Plugins,
+                p,
+                |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
+                cx,
+            ))
+            .into_any_element();
     }
 
     div()
-        .w(px(if collapsed { 72.0 } else { 240.0 }))
-        .flex_shrink_0()
-        .h_full()
+        .w(px(240.))
+        .flex_1()
+        .min_h_0()
         .bg(p.sidebar)
         .border_r_1()
         .border_color(p.border)
-        .px(px(if collapsed { 6.0 } else { 12.0 }))
-        .py_3()
+        .px_3()
+        .py_2()
         .flex()
         .flex_col()
-        .justify_between()
+        .child(primary_list)
+        .child(div().my_5().mx_2().h(px(1.)).bg(p.border))
         .child(
             div()
+                .px_2()
                 .flex()
                 .flex_col()
-                .child(primary_list)
-                .child(div().my_3().h(px(1.)).bg(p.border))
-                .child(util_list),
-        )
-        .when(!collapsed, |el| {
-            let is_authed = app.ytm.as_ref().is_some_and(|y| y.is_authenticated());
-            el.child(
-                div()
-                    .px_3()
-                    .py_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .when(!is_authed, |box_el| {
-                        box_el
-                            .child(pill_btn(
-                                "sidebar_signin",
-                                None,
-                                Some("Sign in".into()),
-                                false,
-                                false,
-                                p,
-                                |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("Sign in to sync your library, mixes, and recommendations."),
-                            )
-                    })
-                    .child(
+                .gap_3()
+                .when(!is_authed, |el| {
+                    el.child(
                         div()
+                            .id("sidebar_signin")
+                            .w_full()
+                            .h(px(36.))
+                            .rounded_full()
+                            .bg(rgba(0xffffff16))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_xs()
-                            .text_color(if app.ytm.is_some() {
-                                p.success
-                            } else if app.ytm_connecting {
-                                p.text_muted
-                            } else {
-                                p.danger
-                            })
-                            .child(if app.ytm_connecting {
-                                "InnerTube: Connecting..."
-                            } else if is_authed {
-                                "InnerTube: Signed in"
-                            } else if app.ytm.is_some() {
-                                "InnerTube: Ready"
-                            } else {
-                                "InnerTube: Offline"
-                            }),
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(rgba(0xffffff24)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_nav_tab(NavTab::Plugins, cx);
+                            }))
+                            .child("Sign in"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(p.text_muted)
-                            .child(format!(
-                                "Queue: {} • Plugins: {enabled_plugins}/{}",
-                                app.queue.tracks().len(),
-                                app.plugins_state.len()
-                            )),
-                    ),
-            )
-        })
+                            .child("Sign in to create & share playlists, get personalized recommendations, and more."),
+                    )
+                })
+                .when(is_authed, |el| {
+                    el.child(
+                        div()
+                            .id("sidebar_account_status")
+                            .w_full()
+                            .h(px(36.))
+                            .px_3()
+                            .rounded_full()
+                            .bg(rgba(0xffffff14))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(rgba(0xffffff22)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_nav_tab(NavTab::Plugins, cx);
+                            }))
+                            .child(material_icon(MaterialIcon::Check, 15.0, p.success))
+                            .child("Signed in"),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_menu_item_row(
+    id: impl Into<ElementId>,
+    icon: MaterialIcon,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(38.))
+        .px_3p5()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .text_sm()
+        .text_color(if active { p.accent } else { p.text })
+        .cursor(CursorStyle::PointingHand)
+        .hover(|s| s.bg(rgba(0xffffff12)))
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+        .child(material_icon(
+            icon,
+            18.0,
+            if active { p.accent } else { p.text_muted },
+        ))
+        .child(div().flex_1().truncate().child(label.into()))
+}
+
+/// Floating `⋮` overflow menu anchored under the topbar for Queue, Lyrics, Downloads, EQ, Settings, Theme, and Mini Player.
+pub fn render_menu_overlay(
+    app: &PineappleApp,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    let p = app.palette;
+    let mut card = div()
+        .id("overflow_menu_card")
+        .absolute()
+        .top(px(58.))
+        .right(px(20.))
+        .w(px(244.))
+        .py_2()
+        .rounded_xl()
+        .bg(p.player_bar)
+        .border_1()
+        .border_color(p.border)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .on_click(|_, _, _| {});
+
+    for tab in NavTab::OVERFLOW_MENU {
+        let active = !app.now_playing_open && app.detail_page.is_none() && app.nav_tab == tab;
+        card = card.child(render_menu_item_row(
+            SharedString::from(format!("menu_tab_{}", tab.id_key())),
+            tab.icon(active),
+            tab.label(),
+            active,
+            p,
+            move |this, _, cx| this.select_nav_tab(tab, cx),
+            cx,
+        ));
+    }
+
+    card = card
+        .child(div().my_1().mx_3().h(px(1.)).bg(p.border))
+        .child(render_menu_item_row(
+            "menu_mini_player",
+            MaterialIcon::MiniPlayer,
+            "Mini Player",
+            false,
+            p,
+            |this, window, cx| this.toggle_mini_mode(window, cx),
+            cx,
+        ))
+        .child(render_menu_item_row(
+            "menu_cycle_theme",
+            MaterialIcon::Palette,
+            format!("Theme: {}", app.config.theme.preset),
+            false,
+            p,
+            |this, _, cx| this.cycle_theme(cx),
+            cx,
+        ))
+        .child(render_menu_item_row(
+            "menu_refresh_feed",
+            MaterialIcon::Refresh,
+            "Refresh Feed",
+            false,
+            p,
+            |this, _, cx| {
+                this.close_menu(cx);
+                this.load_home();
+                this.load_explore();
+                cx.notify();
+            },
+            cx,
+        ));
+
+    div()
+        .id("overflow_menu_backdrop")
+        .absolute()
+        .inset_0()
+        .on_click(cx.listener(|this, _, _, cx| this.close_menu(cx)))
+        .child(card)
 }
 
 pub fn render_main_content(
@@ -950,6 +1097,7 @@ pub fn render_main_content(
         match app.nav_tab {
             NavTab::Home => render_home_page(app, cx).into_any_element(),
             NavTab::Explore => render_explore_page(app, cx).into_any_element(),
+            NavTab::Library => render_library_page(app, cx).into_any_element(),
             NavTab::Search => render_search_page(app, cx).into_any_element(),
             NavTab::Queue => render_queue_page(app, cx).into_any_element(),
             NavTab::Lyrics => render_lyrics_page(app, cx).into_any_element(),
@@ -959,14 +1107,60 @@ pub fn render_main_content(
         }
     };
 
+    let (pad_left, pad_right) = if app.sidebar_collapsed {
+        (96.0, 56.0)
+    } else {
+        (48.0, 48.0)
+    };
+
     div()
         .id("main_scroll_pane")
+        .relative()
         .flex_1()
         .min_h_0()
-        .overflow_scroll()
-        .px_8()
-        .py_6()
+        .overflow_y_scroll()
+        .track_scroll(&app.main_scroll_handle)
+        .on_scroll(cx.listener(|_, _, _, cx| {
+            let entity = cx.entity().downgrade();
+            cx.defer(move |app_cx| {
+                let _ = entity.update(app_cx, |this, cx| {
+                    this.sync_header_scrolled(cx);
+                });
+            });
+        }))
+        .pt(px(82.))
+        .pb_10()
+        .pl(px(pad_left))
+        .pr(px(pad_right))
         .bg(p.bg)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(260.))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0x4a192536), 0.0),
+                    linear_color_stop(rgba(0x00000000), 1.0),
+                )),
+        )
+        .when_some(app.status_banner.clone(), |el, banner| {
+            el.child(
+                div()
+                    .mb_5()
+                    .px_4()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(rgba(0xffffff12))
+                    .border_1()
+                    .border_color(p.border)
+                    .text_xs()
+                    .text_color(p.text)
+                    .child(SharedString::from(banner)),
+            )
+        })
         .child(body)
         .into_any_element()
 }
@@ -1717,7 +1911,8 @@ fn render_now_playing_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -
         .min_h_0()
         .bg(p.bg)
         .px_8()
-        .py_6()
+        .pt(px(80.))
+        .pb_6()
         .flex()
         .flex_row()
         .gap_8()
@@ -1957,6 +2152,178 @@ fn render_lyrics_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
         .child(render_lyrics_lines_body(app, p, cx))
 }
 
+fn render_library_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
+    let p = app.palette;
+    let is_authed = app.ytm.as_ref().is_some_and(|y| y.is_authenticated());
+
+    let actions = div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .child(pill_btn(
+            "lib_open_queue",
+            Some(MaterialIcon::Queue),
+            Some("Playback Queue".into()),
+            false,
+            false,
+            p,
+            |this, _, cx| this.select_nav_tab(NavTab::Queue, cx),
+            cx,
+        ))
+        .child(pill_btn(
+            "lib_open_downloads",
+            Some(MaterialIcon::Download),
+            Some("Offline Downloads".into()),
+            false,
+            false,
+            p,
+            |this, _, cx| this.select_nav_tab(NavTab::Downloads, cx),
+            cx,
+        ))
+        .into_any_element();
+
+    let account_banner = div()
+        .p_5()
+        .rounded_xl()
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(if is_authed {
+                            "YouTube Music account connected"
+                        } else {
+                            "Sign in to sync your YouTube Music library"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child(if is_authed {
+                            "Manage Google OAuth2 session, browser cookies, plugins, and audio settings in Account & Settings."
+                        } else {
+                            "Sign in with Google OAuth2 TV code or a Music cookie header to sync liked tracks and playlists."
+                        }),
+                ),
+        )
+        .child(pill_btn(
+            "lib_signin_btn",
+            Some(MaterialIcon::Person),
+            Some(SharedString::from(if is_authed {
+                "Account"
+            } else {
+                "Sign in"
+            })),
+            !is_authed,
+            false,
+            p,
+            |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
+            cx,
+        ));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_6()
+        .child(shelf_header(None, "Library", Some(actions), p))
+        .child(account_banner)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(shelf_header(
+                    None,
+                    format!("Offline Downloads ({})", app.downloads.len()),
+                    None,
+                    p,
+                ))
+                .child(render_downloads_items(app, "lib_dl", p, cx)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(shelf_header(
+                    None,
+                    format!("Queue ({})", app.queue.tracks().len()),
+                    None,
+                    p,
+                ))
+                .child(render_queue_items_list(app, p, cx)),
+        )
+}
+
+fn render_downloads_items(
+    app: &PineappleApp,
+    id_prefix: &str,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Div {
+    let mut list = div().flex().flex_col().gap_2();
+    if app.downloads.is_empty() {
+        return list.child(
+            div()
+                .text_sm()
+                .text_color(p.text_muted)
+                .child("No offline tracks yet. Click the download icon on any song row to save it locally."),
+        );
+    }
+
+    for (i, path) in app.downloads.iter().enumerate() {
+        let play_path = path.clone();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("track")
+            .to_owned();
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}_item_{i}")))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(div().text_sm().truncate().child(SharedString::from(name)))
+                .child(pill_btn(
+                    SharedString::from(format!("{id_prefix}_play_{i}")),
+                    Some(MaterialIcon::Play),
+                    Some("Play".into()),
+                    true,
+                    false,
+                    p,
+                    move |this, _, cx| this.play_local_file(play_path.clone(), cx),
+                    cx,
+                )),
+        );
+    }
+    list
+}
+
 fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
     let folder = app.config.resolved_downloads_dir();
@@ -1976,7 +2343,7 @@ fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
     )
     .into_any_element();
 
-    let mut root = div()
+    div()
         .flex()
         .flex_col()
         .gap_4()
@@ -1985,53 +2352,8 @@ fn render_downloads_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
             format!("Offline Downloads ({})", app.downloads.len()),
             Some(rescan),
             p,
-        ));
-
-    if app.downloads.is_empty() {
-        return root.child(
-            div()
-                .text_sm()
-                .text_color(p.text_muted)
-                .child("No offline tracks yet. Click the download icon on any song row to save it locally."),
-        );
-    }
-
-    for (i, path) in app.downloads.iter().enumerate() {
-        let play_path = path.clone();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("track")
-            .to_owned();
-        root = root.child(
-            div()
-                .id(SharedString::from(format!("dl_item_{i}")))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(div().text_sm().truncate().child(SharedString::from(name)))
-                .child(pill_btn(
-                    SharedString::from(format!("dl_play_{i}")),
-                    Some(MaterialIcon::Play),
-                    Some("Play".into()),
-                    true,
-                    false,
-                    p,
-                    move |this, _, cx| this.play_local_file(play_path.clone(), cx),
-                    cx,
-                )),
-        );
-    }
-
-    root
+        ))
+        .child(render_downloads_items(app, "dl", p, cx))
 }
 
 fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {

@@ -14,6 +14,7 @@ use pm_ytm::{
 pub enum NavTab {
     Home,
     Explore,
+    Library,
     Search,
     Queue,
     Lyrics,
@@ -30,8 +31,9 @@ pub enum WatchTab {
 }
 
 impl NavTab {
-    pub const PRIMARY: [Self; 3] = [Self::Home, Self::Explore, Self::Queue];
-    pub const UTILITIES: [Self; 4] = [
+    pub const PRIMARY: [Self; 3] = [Self::Home, Self::Explore, Self::Library];
+    pub const OVERFLOW_MENU: [Self; 5] = [
+        Self::Queue,
         Self::Lyrics,
         Self::Downloads,
         Self::Equalizer,
@@ -42,10 +44,11 @@ impl NavTab {
         match self {
             Self::Home => "Home",
             Self::Explore => "Explore",
+            Self::Library => "Library",
             Self::Search => "Search",
-            Self::Queue => "Queue",
+            Self::Queue => "Playback Queue",
             Self::Lyrics => "Lyrics",
-            Self::Downloads => "Downloads",
+            Self::Downloads => "Offline Downloads",
             Self::Equalizer => "Equalizer & DSP",
             Self::Plugins => "Settings & Plugins",
         }
@@ -55,6 +58,7 @@ impl NavTab {
         match self {
             Self::Home => "Home",
             Self::Explore => "Explore",
+            Self::Library => "Library",
             Self::Search => "Search",
             Self::Queue => "Queue",
             Self::Lyrics => "Lyrics",
@@ -68,6 +72,7 @@ impl NavTab {
         match self {
             Self::Home => "home",
             Self::Explore => "explore",
+            Self::Library => "library",
             Self::Search => "search",
             Self::Queue => "queue",
             Self::Lyrics => "lyrics",
@@ -83,6 +88,7 @@ impl NavTab {
             (Self::Home, false) => MaterialIcon::Home,
             (Self::Explore, true) => MaterialIcon::ExploreFilled,
             (Self::Explore, false) => MaterialIcon::Explore,
+            (Self::Library, _) => MaterialIcon::LibraryMusic,
             (Self::Search, _) => MaterialIcon::Search,
             (Self::Queue, _) => MaterialIcon::Queue,
             (Self::Lyrics, true) => MaterialIcon::LyricsFilled,
