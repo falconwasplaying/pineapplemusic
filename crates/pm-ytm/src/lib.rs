@@ -51,6 +51,9 @@ pub struct ResolvedAudioStream {
     pub bitrate: u64,
     pub content_length: Option<u64>,
     pub duration: Option<Duration>,
+    /// Verified leading bytes fetched during stream reachability probing (`0..N`) so playback
+    /// and downloads can start immediately without re-requesting the first chunk.
+    pub initial_bytes: Vec<u8>,
 }
 
 /// Maps a resolved YouTube CDN URL's `c=<CLIENT>` parameter to the matching `User-Agent`.
@@ -460,19 +463,21 @@ impl YtmClient {
     }
 
     async fn probe_stream_readable(&self, stream: &mut ResolvedAudioStream) -> Result<(), String> {
+        const PROBE_END_BYTE: u64 = 65_535;
         let is_googlevideo = stream.url.contains("googlevideo.com");
         let probe_url = if is_googlevideo {
-            append_youtube_range(&stream.url, 0, 1023, 0)
+            append_youtube_range(&stream.url, 0, PROBE_END_BYTE, 0)
         } else {
             stream.url.clone()
         };
 
-        let mut req = stream_get_request(self.http_client(), &probe_url, stream.user_agent);
+        let mut req = stream_get_request(self.http_client(), &probe_url, stream.user_agent)
+            .timeout(Duration::from_secs(4));
         if !is_googlevideo {
-            req = req.header(reqwest::header::RANGE, "bytes=0-1023");
+            req = req.header(reqwest::header::RANGE, format!("bytes=0-{PROBE_END_BYTE}"));
         }
 
-        let mut resp = req
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("probe request failed: {e}"))?;
@@ -494,13 +499,14 @@ impl YtmClient {
             stream.content_length = Some(total);
         }
 
-        let chunk = resp
-            .chunk()
+        let bytes = resp
+            .bytes()
             .await
             .map_err(|e| format!("probe read failed: {e}"))?;
-        if chunk.is_none_or(|b| b.is_empty()) {
+        if bytes.is_empty() {
             return Err("empty 0-byte response body".to_owned());
         }
+        stream.initial_bytes = bytes.to_vec();
         Ok(())
     }
 
@@ -529,6 +535,7 @@ impl YtmClient {
             duration: parse_format_duration(&fmt),
             mime_type: fmt.mime_type,
             bitrate: fmt.bitrate,
+            initial_bytes: Vec::new(),
         })
     }
 }
@@ -543,18 +550,19 @@ fn stream_client_strategies(authenticated: bool) -> &'static [StreamStrategy] {
     if authenticated {
         &[
             StreamStrategy::Explicit("YTMUSIC"),
-            StreamStrategy::AutoFallback,
-            StreamStrategy::Explicit("IOS"),
             StreamStrategy::Explicit("ANDROID_VR"),
+            StreamStrategy::Explicit("IOS"),
+            StreamStrategy::AutoFallback,
             StreamStrategy::Explicit("ANDROID"),
             StreamStrategy::Explicit("VISIONOS"),
         ]
     } else {
+        // Put fast, unblocked direct clients ahead of `VISIONOS`/`AutoFallback` to avoid stalling on resets.
         &[
-            StreamStrategy::AutoFallback,
             StreamStrategy::Explicit("ANDROID_VR"),
             StreamStrategy::Explicit("IOS"),
             StreamStrategy::Explicit("ANDROID"),
+            StreamStrategy::AutoFallback,
             StreamStrategy::Explicit("VISIONOS"),
             StreamStrategy::Explicit("YTMUSIC"),
         ]
@@ -637,6 +645,7 @@ mod tests {
             bitrate: 128_000,
             content_length: Some(3_000_000),
             duration: Some(Duration::from_secs(180)),
+            initial_bytes: Vec::new(),
         };
         assert_eq!(stream.video_id, "vid");
         assert_eq!(stream.bitrate, 128_000);
@@ -666,7 +675,7 @@ mod tests {
         );
         assert_eq!(
             stream_client_strategies(false)[0],
-            StreamStrategy::AutoFallback
+            StreamStrategy::Explicit("ANDROID_VR")
         );
         assert_eq!(
             stream_client_strategies(true)[0],

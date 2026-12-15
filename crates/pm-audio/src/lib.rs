@@ -4,7 +4,6 @@ pub mod dsp;
 pub mod stream_buffer;
 
 use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -52,6 +51,7 @@ enum WorkerCommand {
         mime_type: Option<String>,
         content_length: Option<u64>,
         duration_hint: Option<Duration>,
+        initial_bytes: Vec<u8>,
     },
     PlayFile {
         path: PathBuf,
@@ -136,6 +136,7 @@ impl AudioEngine {
         mime_type: Option<String>,
         content_length: Option<u64>,
         duration_hint: Option<Duration>,
+        initial_bytes: Vec<u8>,
     ) -> Result<(), AudioError> {
         self.tx
             .send(WorkerCommand::PlayHttp {
@@ -146,6 +147,7 @@ impl AudioEngine {
                 mime_type,
                 content_length,
                 duration_hint,
+                initial_bytes,
             })
             .map_err(|_| AudioError::WorkerDisconnected)
     }
@@ -320,6 +322,7 @@ fn worker_loop(
                     mime_type,
                     content_length,
                     duration_hint,
+                    initial_bytes,
                 } => {
                     let generation = reset_active_track(
                         &mut active_stream,
@@ -336,6 +339,7 @@ fn worker_loop(
                         url,
                         user_agent,
                         content_length,
+                        initial_bytes,
                     );
                     active_stream = Some(handle.clone());
 
@@ -350,12 +354,11 @@ fn worker_loop(
                             return;
                         }
 
+                        // Leave `is_seekable` false on HTTP streams so `isomp4` starts playback after
+                        // parsing leading header atoms instead of blocking until the entire song downloads.
                         let mut builder = Decoder::builder().with_data(reader);
                         if let Some(ext) = hint {
                             builder = builder.with_hint(ext);
-                        }
-                        if let Some(len) = content_length.filter(|&len| len > 0) {
-                            builder = builder.with_byte_len(len).with_seekable(true);
                         }
                         match builder.build() {
                             Ok(decoded) => {
@@ -387,9 +390,7 @@ fn worker_loop(
 
                     let decode_result = File::open(&path)
                         .map_err(|e| e.to_string())
-                        .and_then(|file| {
-                            Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())
-                        });
+                        .and_then(|file| Decoder::try_from(file).map_err(|e| e.to_string()));
                     match decode_result {
                         Ok(decoded) => {
                             let duration = decoded.total_duration().or(duration_hint);

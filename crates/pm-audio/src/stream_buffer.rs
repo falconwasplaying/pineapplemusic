@@ -124,40 +124,67 @@ impl ProgressiveAudioReader {
         (Self { shared: shared.clone(), pos: 0 }, shared)
     }
 
-    /// Starts streaming `url` asynchronously into a seekable progressive buffer.
+    /// Starts streaming `url` asynchronously into a progressive buffer, seeding immediately with any
+    /// already-probed `initial_bytes` prefix `[0..N)` so playback decoding starts without waiting.
     pub fn spawn_http(
         runtime: &tokio::runtime::Handle,
         client: reqwest::Client,
         url: String,
         user_agent: Option<String>,
         content_length: Option<u64>,
+        initial_bytes: Vec<u8>,
     ) -> (Self, Arc<StreamHandle>) {
-        let initial_cap = content_length.unwrap_or(0).min(16 * 1024 * 1024) as usize;
+        let seeded_len = initial_bytes.len() as u64;
+        let already_complete = content_length.is_some_and(|len| len > 0 && seeded_len >= len);
+        let initial_cap = content_length
+            .unwrap_or(seeded_len)
+            .max(seeded_len)
+            .min(16 * 1024 * 1024) as usize;
+        let mut data = Vec::with_capacity(initial_cap);
+        data.extend_from_slice(&initial_bytes);
+
         let shared = Arc::new(StreamHandle {
             inner: Mutex::new(BufferInner {
-                data: Vec::with_capacity(initial_cap),
+                data,
                 expected_len: content_length,
-                finished: false,
+                finished: already_complete,
                 error: None,
             }),
             notify: Condvar::new(),
             cancelled: AtomicBool::new(false),
         });
 
+        if already_complete {
+            return (Self { shared: shared.clone(), pos: 0 }, shared);
+        }
+
         let writer = shared.clone();
         runtime.spawn(async move {
-            const CHUNK_SIZE: u64 = 512 * 1024;
+            // Large 2 MB chunks minimize sequential HTTP round-trips while keeping quick recovery.
+            const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
             let result: Result<(), String> = async {
                 let is_googlevideo = url.contains("googlevideo.com");
                 if !is_googlevideo {
-                    let resp = build_stream_request(&client, &url, user_agent.as_deref())
+                    let mut req = build_stream_request(&client, &url, user_agent.as_deref());
+                    if seeded_len > 0 {
+                        req = req.header(reqwest::header::RANGE, format!("bytes={seeded_len}-"));
+                    }
+                    let resp = req
                         .send()
                         .await
                         .map_err(|e| format!("stream request failed: {e}"))?;
-                    if !resp.status().is_success() {
-                        return Err(format!("stream HTTP status {}", resp.status()));
+                    let status = resp.status();
+                    if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return Err(format!("stream HTTP status {status}"));
                     }
-                    if let Some(len) = resp.content_length() {
+                    // If a non-YouTube host ignored `Range` and sent the full 200 body from 0,
+                    // replace the seeded prefix instead of duplicating `[0..seeded_len)`.
+                    if status == reqwest::StatusCode::OK && seeded_len > 0 {
+                        writer.inner.lock().unwrap().data.clear();
+                    }
+                    if let Some(len) = parse_total_from_content_range(&resp)
+                        .or_else(|| (status == reqwest::StatusCode::OK).then(|| resp.content_length()).flatten())
+                    {
                         let mut guard = writer.inner.lock().unwrap();
                         if guard.expected_len.is_none() {
                             guard.expected_len = Some(len);
@@ -168,8 +195,9 @@ impl ProgressiveAudioReader {
                 }
 
                 let mut total = content_length.unwrap_or(0);
-                let mut downloaded: u64 = 0;
-                let mut chunk_index: u32 = 0;
+                let mut downloaded = seeded_len;
+                let mut chunk_index: u32 = u32::from(seeded_len > 0);
+                let mut chunk_retries: u8 = 0;
 
                 loop {
                     if writer.cancelled.load(Ordering::SeqCst) {
@@ -181,10 +209,18 @@ impl ProgressiveAudioReader {
                         downloaded + CHUNK_SIZE - 1
                     };
                     let chunk_url = append_range_params(&url, downloaded, end, chunk_index);
-                    let mut resp = build_stream_request(&client, &chunk_url, user_agent.as_deref())
+                    let resp_res = build_stream_request(&client, &chunk_url, user_agent.as_deref())
                         .send()
-                        .await
-                        .map_err(|e| format!("stream request failed: {e}"))?;
+                        .await;
+                    let mut resp = match resp_res {
+                        Ok(r) => r,
+                        Err(_e) if chunk_retries == 0 => {
+                            chunk_retries += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            continue;
+                        }
+                        Err(e) => return Err(format!("stream request failed: {e}")),
+                    };
 
                     let mut is_full_fallback = false;
                     if !resp.status().is_success()
@@ -214,16 +250,32 @@ impl ProgressiveAudioReader {
                         }
                     }
 
-                    let chunk_bytes = pump_response_chunks(resp, &writer).await?;
-                    downloaded += chunk_bytes;
-                    chunk_index = chunk_index.wrapping_add(1);
+                    match pump_response_chunks(resp, &writer).await {
+                        Ok(chunk_bytes) => {
+                            chunk_retries = 0;
+                            downloaded += chunk_bytes;
+                            chunk_index = chunk_index.wrapping_add(1);
 
-                    if is_full_fallback
-                        || chunk_bytes == 0
-                        || (total > 0 && downloaded >= total)
-                        || (total == 0 && chunk_bytes < CHUNK_SIZE)
-                    {
-                        break;
+                            if is_full_fallback
+                                || chunk_bytes == 0
+                                || (total > 0 && downloaded >= total)
+                                || (total == 0 && chunk_bytes < CHUNK_SIZE)
+                            {
+                                break;
+                            }
+                        }
+                        Err(_err)
+                            if chunk_retries == 0 && !writer.cancelled.load(Ordering::SeqCst) =>
+                        {
+                            // Resume cleanly from the exact byte already committed to `guard.data`.
+                            chunk_retries += 1;
+                            downloaded = {
+                                let guard = writer.inner.lock().unwrap();
+                                guard.data.len() as u64
+                            };
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
                 Ok(())
@@ -404,5 +456,26 @@ mod tests {
             err_handle.wait_for_initial_data().unwrap_err(),
             "stream HTTP status 403 Forbidden"
         );
+    }
+
+    #[test]
+    fn spawn_http_completes_immediately_when_initial_bytes_cover_content_length() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let seed = b"ftypM4A test".to_vec();
+        let (mut reader, handle) = ProgressiveAudioReader::spawn_http(
+            rt.handle(),
+            reqwest::Client::new(),
+            "http://127.0.0.1:0/unused".to_owned(),
+            None,
+            Some(seed.len() as u64),
+            seed.clone(),
+        );
+        assert!(handle.wait_for_initial_data().is_ok());
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out, seed);
     }
 }

@@ -44,7 +44,7 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-f", FocusSearch, Some("PmApp")),
         KeyBinding::new("ctrl-right", NextTrack, Some("PmApp")),
         KeyBinding::new("ctrl-left", PrevTrack, Some("PmApp")),
-        KeyBinding::new("space", TogglePlayPause, Some("PmApp")),
+        KeyBinding::new("space", TogglePlayPause, Some("PmApp && !PmTextInput")),
         KeyBinding::new("ctrl-m", ToggleMute, Some("PmApp")),
         KeyBinding::new("ctrl-q", QuitApp, Some("PmApp")),
         KeyBinding::new("cmd-q", QuitApp, Some("PmApp")),
@@ -594,6 +594,7 @@ impl PineappleApp {
                 mime_type,
                 content_length,
                 duration,
+                initial_bytes,
             } => {
                 let is_current = self
                     .queue
@@ -611,6 +612,7 @@ impl PineappleApp {
                         Some(mime_type),
                         content_length,
                         duration,
+                        initial_bytes,
                     ) {
                         self.status_banner = Some(format!("Audio error: {err}"));
                     }
@@ -1008,6 +1010,7 @@ impl PineappleApp {
                         mime_type: stream.mime_type,
                         content_length: stream.content_length,
                         duration: stream.duration.or(duration_hint),
+                        initial_bytes: stream.initial_bytes,
                     });
                 }
                 Err(err) => {

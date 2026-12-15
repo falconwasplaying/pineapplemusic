@@ -160,6 +160,7 @@ pub enum BackendMsg {
         mime_type: String,
         content_length: Option<u64>,
         duration: Option<std::time::Duration>,
+        initial_bytes: Vec<u8>,
     },
     StreamFailed {
         video_id: String,
