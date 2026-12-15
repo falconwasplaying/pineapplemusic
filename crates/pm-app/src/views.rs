@@ -1,18 +1,21 @@
 //! Native GPUI views styled after `music.youtube.com`: docked chrome, collapsible rail,
 //! 3-column Quick Picks, carousel shelves, Explore grid, Watch split drawer, and DSP/Plugin panels.
 
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, ElementId, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
-    WindowControlArea, div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
-    rgb, rgba,
+    Animation, AnimationExt, AnyElement, Context, CursorStyle, Div, ElementId, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, SharedString, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, div, ease_in_out,
+    ease_out_quint, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px, rgb,
+    rgba,
 };
 use pm_core::config::EQ_BAND_FREQUENCIES_HZ;
 use pm_core::{
     AlbumSummary, ArtistSummary, PlaybackStatus, PlaylistSummary, Track,
 };
 
-use crate::app::PineappleApp;
+use crate::app::{PineappleApp, ScrollPane};
 use crate::components::horizontal_slider;
 use crate::icons::{MaterialIcon, material_icon};
 use crate::state::{DetailPage, EQ_PRESETS, NavTab, WatchTab};
@@ -36,17 +39,37 @@ const MOOD_ACCENTS: &[u32] = &[
     0xff0033, 0x3ea6ff, 0x2ba640, 0xfbbf24, 0xc084fc, 0xfb7185, 0x38bdf8, 0xf97316,
 ];
 
-/// Compact circular ghost icon button (no background until hovered), generic across view types.
-pub(crate) fn ghost_icon_btn<V: 'static>(
+// Critically damped (~200 ms settle) spring matching `music.youtube.com` bar opacity transitions.
+fn chrome_fade_spring(visible: bool) -> SpringAnimation<f32> {
+    SpringAnimation::new(SpringConfig::new(625.0, 50.0, 1.0))
+        .to(if visible { 1.0_f32 } else { 0.0_f32 })
+}
+
+fn smooth_reveal<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    dur_ms: u64,
+    slide_px: f32,
+) -> impl IntoElement {
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(dur_ms)).with_easing(ease_out_quint()),
+        move |el, t| {
+            let t = t.clamp(0.0, 1.0);
+            el.opacity(t).mt(px(slide_px * (1.0 - t)))
+        },
+    )
+}
+
+/// Shared circular ghost icon button container without binding an entity lease.
+pub(crate) fn ghost_icon_container(
     id: impl Into<ElementId>,
     icon: MaterialIcon,
     icon_px: f32,
     btn_px: f32,
     active: bool,
     p: ThemePalette,
-    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-    cx: &mut Context<V>,
-) -> impl IntoElement {
+) -> gpui::Stateful<Div> {
     let fg = if active { p.accent } else { p.text };
 
     div()
@@ -59,8 +82,22 @@ pub(crate) fn ghost_icon_btn<V: 'static>(
         .justify_center()
         .cursor(CursorStyle::PointingHand)
         .hover(move |s| s.bg(p.surface_hover))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
         .child(material_icon(icon, icon_px, fg))
+}
+
+/// Compact circular ghost icon button (no background until hovered), generic across view types.
+pub(crate) fn ghost_icon_btn<V: 'static>(
+    id: impl Into<ElementId>,
+    icon: MaterialIcon,
+    icon_px: f32,
+    btn_px: f32,
+    active: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    ghost_icon_container(id, icon, icon_px, btn_px, active, p)
+        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -606,19 +643,30 @@ fn render_carousel_shelf(
     };
 
     let visible_cards = cards.into_iter().skip(offset).take(page_size);
+    let strip = div()
+        .flex()
+        .flex_row()
+        .gap_3()
+        .overflow_hidden()
+        .children(visible_cards);
+    let card_row: AnyElement = if app.shelf_offsets.contains_key(shelf_key) {
+        strip
+            .with_animation(
+                SharedString::from(format!("shelf_cards_{shelf_key}_{offset}")),
+                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                |el, t| el.opacity(0.25 + 0.75 * t.clamp(0.0, 1.0)),
+            )
+            .into_any_element()
+    } else {
+        strip.into_any_element()
+    };
+
     div()
         .flex()
         .flex_col()
         .gap_3()
         .child(shelf_header(strapline, title, controls, p))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_3()
-                .overflow_hidden()
-                .children(visible_cards),
-        )
+        .child(card_row)
 }
 
 fn window_caption_btn(
@@ -666,13 +714,30 @@ pub fn render_topbar(
         .flex()
         .flex_row()
         .items_center()
+        .when(!collapsed, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .bottom_0()
+                    .w(px(240.))
+                    .bg(p.sidebar),
+            )
+        })
         .child(
             div()
+                .id("topbar_bg_layer")
                 .absolute()
                 .inset_0()
-                .when(solid_topbar, |el| {
-                    el.bg(p.bg).border_b_1().border_color(p.border)
-                }),
+                .bg(p.bg)
+                .border_b_1()
+                .border_color(p.border)
+                .with_spring(
+                    "topbar_bg_fade",
+                    chrome_fade_spring(solid_topbar),
+                    |el, opacity| el.opacity(opacity.clamp(0.0, 1.0)),
+                ),
         )
         .child(
             div()
@@ -688,7 +753,6 @@ pub fn render_topbar(
                 .w(px(brand_w))
                 .h_full()
                 .flex_shrink_0()
-                .when(!collapsed && !solid_topbar, |el| el.bg(p.sidebar))
                 .pl(px(16.))
                 .flex()
                 .flex_row()
@@ -997,11 +1061,17 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
             .gap_1()
             .child(
                 div()
+                    .id("sidebar_bg_layer")
                     .absolute()
                     .inset_0()
-                    .when(solid_rail, |el| {
-                        el.bg(p.sidebar).border_r_1().border_color(p.border)
-                    }),
+                    .bg(p.sidebar)
+                    .border_r_1()
+                    .border_color(p.border)
+                    .with_spring(
+                        "sidebar_bg_fade",
+                        chrome_fade_spring(solid_rail),
+                        |el, opacity| el.opacity(opacity.clamp(0.0, 1.0)),
+                    ),
             )
             .child(primary_list)
             .child(render_collapsed_tile(
@@ -1196,6 +1266,15 @@ pub fn render_menu_overlay(
             cx,
         ));
 
+    let card = card.with_animation(
+        ("overflow_menu_pop", app.menu_transition_gen),
+        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+        |el, t| {
+            let t = t.clamp(0.0, 1.0);
+            el.top(px(50.0 + 8.0 * t)).opacity(t)
+        },
+    );
+
     div()
         .id("overflow_menu_backdrop")
         .absolute()
@@ -1205,6 +1284,7 @@ pub fn render_menu_overlay(
 }
 
 fn render_ambient_layer(
+    anim_key: impl Into<SharedString>,
     source: impl Into<gpui::ImageSource>,
     bg_h: f32,
     scrim_h: f32,
@@ -1233,6 +1313,11 @@ fn render_ambient_layer(
                     linear_color_stop(p.bg, 1.0),
                 )),
         )
+        .with_animation(
+            anim_key.into(),
+            Animation::new(Duration::from_millis(280)).with_easing(ease_in_out),
+            |el, t| el.opacity(t.clamp(0.0, 1.0)),
+        )
         .into_any_element()
 }
 
@@ -1251,7 +1336,13 @@ fn render_ambient_backdrop(app: &PineappleApp, vh: f32, p: ThemePalette) -> Opti
                     .blurred_cover_bg
                     .as_ref()
                     .filter(|(u, _)| u == target_url)?;
-                return Some(render_ambient_layer(blurred.clone(), bg_h, vh.max(bg_h + 4.0), p));
+                return Some(render_ambient_layer(
+                    format!("ambient_album:{target_url}"),
+                    blurred.clone(),
+                    bg_h,
+                    vh.max(bg_h + 4.0),
+                    p,
+                ));
             }
             DetailPage::Playlist(playlist) => {
                 let target_url = playlist
@@ -1262,18 +1353,36 @@ fn render_ambient_backdrop(app: &PineappleApp, vh: f32, p: ThemePalette) -> Opti
                     .blurred_cover_bg
                     .as_ref()
                     .filter(|(u, _)| u == target_url)?;
-                return Some(render_ambient_layer(blurred.clone(), bg_h, vh.max(bg_h + 4.0), p));
+                return Some(render_ambient_layer(
+                    format!("ambient_playlist:{target_url}"),
+                    blurred.clone(),
+                    bg_h,
+                    vh.max(bg_h + 4.0),
+                    p,
+                ));
             }
             DetailPage::Artist(artist) => {
                 let url = artist.background_url.as_deref()?;
-                return Some(render_ambient_layer(url.to_owned(), bg_h, home_scrim_h, p));
+                return Some(render_ambient_layer(
+                    format!("ambient_artist:{url}"),
+                    url.to_owned(),
+                    bg_h,
+                    home_scrim_h,
+                    p,
+                ));
             }
         }
     }
 
     if app.nav_tab == NavTab::Home {
         if let Some(url) = app.home_background_url.as_deref() {
-            return Some(render_ambient_layer(url.to_owned(), bg_h, home_scrim_h, p));
+            return Some(render_ambient_layer(
+                format!("ambient_home:{url}"),
+                url.to_owned(),
+                bg_h,
+                home_scrim_h,
+                p,
+            ));
         }
     }
 
@@ -1323,14 +1432,9 @@ pub fn render_main_content(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .track_scroll(&app.main_scroll_handle)
-        .on_scroll(cx.listener(|_, _, _, cx| {
-            let entity = cx.entity().downgrade();
-            cx.defer(move |app_cx| {
-                let _ = entity.update(app_cx, |this, cx| {
-                    this.sync_header_scrolled(cx);
-                });
-            });
+        .track_scroll(&app.main_scroll.handle)
+        .on_scroll(cx.listener(|this, ev, window, cx| {
+            this.on_pane_scroll(ScrollPane::Main, ev, window, cx);
         }))
         .pt(px(82.))
         .pb_10()
@@ -1339,6 +1443,7 @@ pub fn render_main_content(
         .bg(p.bg)
         .when_some(ambient, |el, layer| el.child(layer))
         .when_some(app.status_banner.clone(), |el, banner| {
+            let banner_id = SharedString::from(format!("status_banner:{banner}"));
             el.child(
                 div()
                     .mb_5()
@@ -1350,10 +1455,23 @@ pub fn render_main_content(
                     .border_color(p.border)
                     .text_xs()
                     .text_color(p.text)
-                    .child(SharedString::from(banner)),
+                    .child(SharedString::from(banner))
+                    .with_animation(
+                        banner_id,
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |el, t| {
+                            let t = t.clamp(0.0, 1.0);
+                            el.opacity(t).mt(px(4.0 * (1.0 - t)))
+                        },
+                    ),
             )
         })
-        .child(body)
+        .child(smooth_reveal(
+            div().child(body),
+            ("main_body_anim", app.view_transition_gen),
+            170,
+            8.0,
+        ))
         .into_any_element()
 }
 
@@ -1869,9 +1987,7 @@ fn render_detail_page(
                 false,
                 p,
                 |this, _, cx| {
-                    this.detail_page = None;
-                    this.reset_main_scroll();
-                    cx.notify();
+                    this.close_detail(cx);
                 },
                 cx,
             )),
@@ -2116,10 +2232,9 @@ fn render_now_playing_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -
         render_lyrics_lines_body(app, p, cx)
     };
 
-    div()
+    let content = div()
         .flex_1()
         .min_h_0()
-        .bg(p.bg)
         .px_8()
         .pt(px(80.))
         .pb_6()
@@ -2286,10 +2401,32 @@ fn render_now_playing_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -
                         .id("watch_right_scroll")
                         .flex_1()
                         .min_h_0()
-                        .overflow_scroll()
-                        .child(right_body),
+                        .overflow_y_scroll()
+                        .track_scroll(&app.watch_scroll.handle)
+                        .on_scroll(cx.listener(|this, ev, window, cx| {
+                            this.on_pane_scroll(ScrollPane::Watch, ev, window, cx);
+                        }))
+                        .child(smooth_reveal(
+                            right_body,
+                            ("watch_tab_body", app.watch_transition_gen),
+                            150,
+                            6.0,
+                        )),
                 ),
-        )
+        );
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .bg(p.bg)
+        .flex()
+        .flex_col()
+        .child(smooth_reveal(
+            content,
+            ("now_playing_body", app.view_transition_gen),
+            180,
+            10.0,
+        ))
 }
 
 fn render_queue_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {

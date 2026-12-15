@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, RenderImage,
-    RetainAllImageCache, ScrollHandle, Window, WindowBounds, actions, deferred, div, image_cache,
-    point, prelude::*, px, size,
+    RetainAllImageCache, ScrollDelta, ScrollEvent, ScrollHandle, Window, WindowBounds, actions,
+    deferred, div, image_cache, point, prelude::*, px, size,
 };
 use pm_audio::{AudioEngine, AudioEvent};
 use pm_core::{
@@ -51,6 +51,114 @@ pub fn bind_app_keys(cx: &mut App) {
     ]);
 }
 
+/// Scrollable view panes driven by [`SmoothScroll`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollPane {
+    Main,
+    Watch,
+}
+
+fn next_wheel_target(
+    current_y: f32,
+    prev_target: Option<f32>,
+    delta_y: f32,
+    min_y: f32,
+) -> Option<f32> {
+    let base_y = match prev_target {
+        Some(prev) if (prev - current_y).signum() == delta_y.signum() => prev,
+        _ => current_y,
+    };
+    let next_target = (base_y + delta_y).clamp(min_y, 0.0);
+    ((next_target - current_y).abs() >= 0.4).then_some(next_target)
+}
+
+fn advance_scroll_step(current_y: f32, target_y: f32, min_y: f32, dt: f32) -> (f32, bool) {
+    let clamped_target = target_y.clamp(min_y, 0.0);
+    let diff = clamped_target - current_y;
+    if diff.abs() <= 0.35 {
+        (clamped_target, false)
+    } else {
+        let alpha = 1.0 - (-17.5 * dt.clamp(0.001, 0.05)).exp();
+        (current_y + diff * alpha, true)
+    }
+}
+
+/// Frame-rate-independent damped wheel scroller wrapping a GPUI [`ScrollHandle`].
+pub(crate) struct SmoothScroll {
+    pub(crate) handle: ScrollHandle,
+    target_y: Option<f32>,
+    last_tick: Option<Instant>,
+    frame_pending: bool,
+}
+
+impl SmoothScroll {
+    fn new() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            target_y: None,
+            last_tick: None,
+            frame_pending: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.handle.set_offset(point(px(0.), px(0.)));
+        self.clear_motion();
+    }
+
+    fn clear_motion(&mut self) {
+        self.target_y = None;
+        self.last_tick = None;
+    }
+
+    /// Converts discrete wheel line ticks (`WM_MOUSEWHEEL`) into a damped scroll target while
+    /// keeping precision pixel streams (touchpad) 1:1 native.
+    fn on_wheel(&mut self, event: &ScrollEvent, line_height: gpui::Pixels) -> bool {
+        let ScrollDelta::Lines(lines) = event.delta else {
+            self.clear_motion();
+            return false;
+        };
+        if lines.y == 0.0 {
+            return false;
+        }
+
+        let px_per_line = (f32::from(line_height) * 1.65).max(32.0);
+        let delta_y = lines.y * px_per_line;
+        let current_y = f32::from(self.handle.offset().y);
+        let min_y = -f32::from(self.handle.max_offset().y).max(0.0);
+
+        self.target_y = next_wheel_target(current_y, self.target_y, delta_y, min_y);
+        if self.target_y.is_none() {
+            self.last_tick = None;
+        }
+        true
+    }
+
+    /// Advances the scroll offset one display frame toward `target_y` using exponential decay.
+    fn step(&mut self, now: Instant) -> bool {
+        let Some(target) = self.target_y else {
+            self.last_tick = None;
+            return false;
+        };
+        let min_y = -f32::from(self.handle.max_offset().y).max(0.0);
+        let current = f32::from(self.handle.offset().y);
+        let dt = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        self.last_tick = Some(now);
+
+        let (next_y, keep_going) = advance_scroll_step(current, target, min_y, dt);
+        if keep_going {
+            self.target_y = Some(target.clamp(min_y, 0.0));
+        } else {
+            self.clear_motion();
+        }
+        self.handle.set_offset(point(px(0.), px(next_y)));
+        keep_going
+    }
+}
+
 /// Root GPUI view entity for `pineapplemusic`.
 pub struct PineappleApp {
     pub(crate) runtime: tokio::runtime::Runtime,
@@ -72,7 +180,11 @@ pub struct PineappleApp {
     pub(crate) sidebar_collapsed: bool,
     pub(crate) menu_open: bool,
     pub(crate) header_scrolled: bool,
-    pub(crate) main_scroll_handle: ScrollHandle,
+    pub(crate) main_scroll: SmoothScroll,
+    pub(crate) watch_scroll: SmoothScroll,
+    pub(crate) view_transition_gen: u64,
+    pub(crate) watch_transition_gen: u64,
+    pub(crate) menu_transition_gen: u64,
     pub(crate) now_playing_open: bool,
     pub(crate) watch_tab: WatchTab,
     pub(crate) mini_mode: bool,
@@ -185,7 +297,11 @@ impl PineappleApp {
             sidebar_collapsed: false,
             menu_open: false,
             header_scrolled: false,
-            main_scroll_handle: ScrollHandle::new(),
+            main_scroll: SmoothScroll::new(),
+            watch_scroll: SmoothScroll::new(),
+            view_transition_gen: 0,
+            watch_transition_gen: 0,
+            menu_transition_gen: 0,
             now_playing_open: false,
             watch_tab: WatchTab::UpNext,
             mini_mode: false,
@@ -331,10 +447,7 @@ impl PineappleApp {
 
                         app.flush_config_if_due();
 
-                        let scrolled = !app.now_playing_open
-                            && app.main_scroll_handle.offset().y < px(-4.0);
-                        if scrolled != app.header_scrolled {
-                            app.header_scrolled = scrolled;
+                        if app.update_header_scrolled_flag() {
                             root_dirty = true;
                         }
 
@@ -447,6 +560,7 @@ impl PineappleApp {
                     self.request_blurred_background(url);
                 }
                 self.detail_page = Some(detail);
+                self.bump_view_transition();
             }
             BackendMsg::BlurredBackgroundReady { url, image } => {
                 self.blurred_cover_bg = Some((url, image));
@@ -633,11 +747,16 @@ impl PineappleApp {
     }
 
     pub(crate) fn select_home_chip(&mut self, params: Option<String>, cx: &mut Context<Self>) {
+        let switching_view =
+            self.nav_tab != NavTab::Home || self.detail_page.is_some() || self.now_playing_open;
         self.nav_tab = NavTab::Home;
         self.detail_page = None;
         self.now_playing_open = false;
         self.menu_open = false;
         self.reset_main_scroll();
+        if switching_view {
+            self.bump_view_transition();
+        }
         self.load_home_with_params(params);
         cx.notify();
     }
@@ -704,11 +823,16 @@ impl PineappleApp {
         if trimmed.is_empty() {
             return;
         }
+        let switching_view =
+            self.nav_tab != NavTab::Search || self.detail_page.is_some() || self.now_playing_open;
         self.nav_tab = NavTab::Search;
         self.detail_page = None;
         self.now_playing_open = false;
         self.menu_open = false;
         self.reset_main_scroll();
+        if switching_view {
+            self.bump_view_transition();
+        }
         self.sync_live_views(cx);
         self.is_searching = true;
         let Some(client) = self.ytm.clone() else {
@@ -1095,20 +1219,113 @@ impl PineappleApp {
         cx.notify();
     }
 
+    fn scroll_mut(&mut self, pane: ScrollPane) -> &mut SmoothScroll {
+        match pane {
+            ScrollPane::Main => &mut self.main_scroll,
+            ScrollPane::Watch => &mut self.watch_scroll,
+        }
+    }
+
+    fn bump_view_transition(&mut self) {
+        self.view_transition_gen = self.view_transition_gen.wrapping_add(1);
+    }
+
+    fn update_header_scrolled_flag(&mut self) -> bool {
+        let scrolled = !self.now_playing_open && self.main_scroll.handle.offset().y < px(-4.0);
+        if scrolled != self.header_scrolled {
+            self.header_scrolled = scrolled;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn schedule_scroll_frame(
+        &mut self,
+        pane: ScrollPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scroll = self.scroll_mut(pane);
+        if scroll.frame_pending || scroll.target_y.is_none() {
+            return;
+        }
+        scroll.frame_pending = true;
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |window, app_cx| {
+            let _ = entity.update(app_cx, |this, cx| {
+                this.advance_smooth_scroll(pane, window, cx);
+            });
+        });
+    }
+
+    fn advance_smooth_scroll(
+        &mut self,
+        pane: ScrollPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keep_going = {
+            let scroll = self.scroll_mut(pane);
+            scroll.frame_pending = false;
+            scroll.step(Instant::now())
+        };
+        if pane == ScrollPane::Main {
+            self.update_header_scrolled_flag();
+        }
+        if keep_going {
+            self.schedule_scroll_frame(pane, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_pane_scroll(
+        &mut self,
+        pane: ScrollPane,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_height = window.line_height();
+        if self.scroll_mut(pane).on_wheel(event, line_height) {
+            cx.stop_propagation();
+            self.schedule_scroll_frame(pane, window, cx);
+            return;
+        }
+
+        if pane == ScrollPane::Main {
+            let entity = cx.entity().downgrade();
+            cx.defer(move |app_cx| {
+                let _ = entity.update(app_cx, |this, cx| {
+                    this.sync_header_scrolled(cx);
+                });
+            });
+        }
+    }
+
     pub(crate) fn reset_main_scroll(&mut self) {
-        self.main_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.main_scroll.reset();
         self.header_scrolled = false;
     }
 
     pub(crate) fn sync_header_scrolled(&mut self, cx: &mut Context<Self>) {
-        let scrolled = !self.now_playing_open && self.main_scroll_handle.offset().y < px(-4.0);
-        if scrolled != self.header_scrolled {
-            self.header_scrolled = scrolled;
+        if self.update_header_scrolled_flag() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
+        if self.detail_page.take().is_some() {
+            self.reset_main_scroll();
+            self.bump_view_transition();
             cx.notify();
         }
     }
 
     pub(crate) fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.menu_open {
+            self.menu_transition_gen = self.menu_transition_gen.wrapping_add(1);
+        }
         self.menu_open = !self.menu_open;
         cx.notify();
     }
@@ -1121,11 +1338,16 @@ impl PineappleApp {
     }
 
     pub(crate) fn select_nav_tab(&mut self, tab: NavTab, cx: &mut Context<Self>) {
+        let switching_view =
+            self.nav_tab != tab || self.detail_page.is_some() || self.now_playing_open;
         self.nav_tab = tab;
         self.detail_page = None;
         self.now_playing_open = false;
         self.menu_open = false;
         self.reset_main_scroll();
+        if switching_view {
+            self.bump_view_transition();
+        }
         if tab == NavTab::Lyrics {
             self.last_lyric_active_idx = self
                 .lyrics
@@ -1147,18 +1369,26 @@ impl PineappleApp {
     pub(crate) fn toggle_now_playing(&mut self, cx: &mut Context<Self>) {
         self.now_playing_open = !self.now_playing_open;
         self.menu_open = false;
-        if self.now_playing_open && self.watch_tab == WatchTab::Lyrics {
-            self.last_lyric_active_idx = self
-                .lyrics
-                .as_ref()
-                .and_then(|(_, l)| l.active_line_at(self.snapshot.position));
+        self.bump_view_transition();
+        if self.now_playing_open {
+            self.watch_scroll.reset();
+            if self.watch_tab == WatchTab::Lyrics {
+                self.last_lyric_active_idx = self
+                    .lyrics
+                    .as_ref()
+                    .and_then(|(_, l)| l.active_line_at(self.snapshot.position));
+            }
         }
         self.sync_live_views(cx);
         cx.notify();
     }
 
     pub(crate) fn set_watch_tab(&mut self, tab: WatchTab, cx: &mut Context<Self>) {
-        self.watch_tab = tab;
+        if self.watch_tab != tab {
+            self.watch_tab = tab;
+            self.watch_scroll.reset();
+            self.watch_transition_gen = self.watch_transition_gen.wrapping_add(1);
+        }
         if tab == WatchTab::Lyrics {
             self.last_lyric_active_idx = self
                 .lyrics
@@ -1504,5 +1734,46 @@ impl Render for PineappleApp {
         image_cache(self.artwork_cache.clone())
             .size_full()
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{advance_scroll_step, next_wheel_target};
+
+    #[test]
+    fn wheel_target_accumulates_same_direction_and_pivots_on_reverse() {
+        let first = next_wheel_target(0.0, None, -96.0, -1000.0).unwrap();
+        assert_eq!(first, -96.0);
+
+        let stacked = next_wheel_target(-24.0, Some(first), -96.0, -1000.0).unwrap();
+        assert_eq!(stacked, -192.0);
+
+        // Reversing direction pivots cleanly from current offset rather than stale momentum.
+        let reversed = next_wheel_target(-24.0, Some(stacked), 96.0, -1000.0);
+        assert_eq!(reversed, Some(0.0));
+    }
+
+    #[test]
+    fn wheel_target_clamps_bounds_and_skips_noop() {
+        assert_eq!(next_wheel_target(0.0, None, 96.0, -500.0), None);
+        assert_eq!(
+            next_wheel_target(-450.0, None, -96.0, -500.0),
+            Some(-500.0)
+        );
+    }
+
+    #[test]
+    fn scroll_step_converges_exponentially_to_target() {
+        let mut y = 0.0;
+        let mut active = true;
+        for _ in 0..40 {
+            if !active {
+                break;
+            }
+            (y, active) = advance_scroll_step(y, -120.0, -800.0, 1.0 / 60.0);
+        }
+        assert!(!active);
+        assert_eq!(y, -120.0);
     }
 }

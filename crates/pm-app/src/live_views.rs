@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gpui::{
-    Context, Corners, CursorStyle, InteractiveElement, IntoElement, ParentElement, Render,
+    Context, Corners, CursorStyle, ElementId, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div, fill, point,
     px, size,
 };
@@ -13,7 +13,24 @@ use crate::app::PineappleApp;
 use crate::components::{SliderState, horizontal_slider, top_progress_slider};
 use crate::icons::MaterialIcon;
 use crate::theme::ThemePalette;
-use crate::views::{artwork, ghost_icon_btn};
+use crate::views::{artwork, ghost_icon_container};
+
+#[allow(clippy::too_many_arguments)]
+fn bar_icon_btn(
+    id: impl Into<ElementId>,
+    icon: MaterialIcon,
+    icon_px: f32,
+    btn_px: f32,
+    active: bool,
+    p: ThemePalette,
+    app: &WeakEntity<PineappleApp>,
+    action: impl Fn(&mut PineappleApp, &mut Context<PineappleApp>) + 'static,
+) -> impl IntoElement {
+    let app = app.clone();
+    ghost_icon_container(id, icon, icon_px, btn_px, active, p).on_click(move |_, _, cx| {
+        let _ = app.update(cx, |root, cx| action(root, cx));
+    })
+}
 
 /// Isolated YouTube Music-style `74px` docked player bar with top-edge hairline progress scrubber.
 pub struct PlaybackBarView {
@@ -73,7 +90,7 @@ impl PlaybackBarView {
 }
 
 impl Render for PlaybackBarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let track = self.snapshot.track.as_ref();
         let title = track
@@ -120,6 +137,7 @@ impl Render for PlaybackBarView {
         let app_for_seek = self.app.clone();
         let seek_total = self.snapshot.duration;
         let app_for_vol = self.app.clone();
+        let app_for_watch = self.app.clone();
 
         div()
             .h(px(74.))
@@ -159,42 +177,35 @@ impl Render for PlaybackBarView {
                             .flex_row()
                             .items_center()
                             .gap_1p5()
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_prev",
                                 MaterialIcon::SkipPrev,
                                 22.0,
                                 36.0,
                                 false,
                                 p,
-                                |this, _, cx| {
-                                    let _ = this.app.update(cx, |app, cx| app.prev_track(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.prev_track(cx),
                             ))
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_play",
                                 play_icon,
                                 30.0,
                                 42.0,
                                 false,
                                 p,
-                                |this, _, cx| {
-                                    let _ =
-                                        this.app.update(cx, |app, cx| app.toggle_play_pause(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.toggle_play_pause(cx),
                             ))
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_next",
                                 MaterialIcon::SkipNext,
                                 22.0,
                                 36.0,
                                 false,
                                 p,
-                                |this, _, cx| {
-                                    let _ = this.app.update(cx, |app, cx| app.next_track(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.next_track(cx),
                             ))
                             .child(
                                 div()
@@ -227,11 +238,10 @@ impl Render for PlaybackBarView {
                                     .gap_3()
                                     .cursor(CursorStyle::PointingHand)
                                     .hover(move |s| s.bg(p.surface_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let _ = this
-                                            .app
-                                            .update(cx, |app, cx| app.toggle_now_playing(cx));
-                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        let _ =
+                                            app_for_watch.update(cx, |app, cx| app.toggle_now_playing(cx));
+                                    })
                                     .child(artwork(thumb, 40.0, 4.0, p))
                                     .child(
                                         div()
@@ -257,21 +267,17 @@ impl Render for PlaybackBarView {
                                             ),
                                     ),
                             )
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_radio",
                                 MaterialIcon::Radio,
                                 18.0,
                                 32.0,
                                 false,
                                 p,
-                                |this, _, cx| {
-                                    let _ = this
-                                        .app
-                                        .update(cx, |app, cx| app.fill_radio_from_current(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.fill_radio_from_current(cx),
                             ))
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_download",
                                 if self.is_downloading {
                                     MaterialIcon::Refresh
@@ -282,12 +288,8 @@ impl Render for PlaybackBarView {
                                 32.0,
                                 false,
                                 p,
-                                |this, _, cx| {
-                                    let _ = this
-                                        .app
-                                        .update(cx, |app, cx| app.download_current_track(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.download_current_track(cx),
                             )),
                     )
                     .child(
@@ -299,7 +301,7 @@ impl Render for PlaybackBarView {
                             .items_center()
                             .justify_end()
                             .gap_1()
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_mute",
                                 if self.snapshot.muted {
                                     MaterialIcon::VolumeOff
@@ -310,10 +312,8 @@ impl Render for PlaybackBarView {
                                 34.0,
                                 self.snapshot.muted,
                                 p,
-                                |this, _, cx| {
-                                    let _ = this.app.update(cx, |app, cx| app.toggle_mute(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.toggle_mute(cx),
                             ))
                             .child(div().w(px(80.)).mr_1().child(horizontal_slider(
                                 "bar_volume_slider",
@@ -330,31 +330,27 @@ impl Render for PlaybackBarView {
                                     });
                                 },
                             )))
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_repeat",
                                 repeat_icon,
                                 19.0,
                                 34.0,
                                 self.snapshot.repeat != RepeatMode::Off,
                                 p,
-                                |this, _, cx| {
-                                    let _ = this.app.update(cx, |app, cx| app.cycle_repeat(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.cycle_repeat(cx),
                             ))
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_shuffle",
                                 MaterialIcon::Shuffle,
                                 19.0,
                                 34.0,
                                 self.snapshot.shuffle,
                                 p,
-                                |this, _, cx| {
-                                    let _ = this.app.update(cx, |app, cx| app.toggle_shuffle(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.toggle_shuffle(cx),
                             ))
-                            .child(ghost_icon_btn(
+                            .child(bar_icon_btn(
                                 "bar_watch_toggle",
                                 if self.now_playing_open {
                                     MaterialIcon::ArrowDropDown
@@ -365,11 +361,8 @@ impl Render for PlaybackBarView {
                                 36.0,
                                 self.now_playing_open,
                                 p,
-                                |this, _, cx| {
-                                    let _ =
-                                        this.app.update(cx, |app, cx| app.toggle_now_playing(cx));
-                                },
-                                cx,
+                                &self.app,
+                                |app, cx| app.toggle_now_playing(cx),
                             )),
                     ),
             )
