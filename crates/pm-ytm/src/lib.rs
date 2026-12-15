@@ -6,13 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use innertube_rs::{DeviceAndUserCode, OAuth2ClientID, OAuth2Tokens};
+use innertube_rs::endpoints::music::{
+    parse_music_album_response, parse_music_artist_response, parse_music_home_response,
+    parse_music_playlist_details_response,
+};
 use innertube_rs::{
     FormatFilter, FormatType, Innertube, MusicSearchFilter, QualityPreference, SessionOptions,
 };
 use pm_core::{
-    AlbumSummary, ArtistSummary, AudioQuality, HomeSection, Lyrics, PlaylistSummary, SearchResults,
-    Track,
+    AlbumSummary, ArtistSummary, AudioQuality, HomeChip, HomeFeed, HomeSection, Lyrics,
+    PlaylistSummary, SearchResults, Track,
 };
+use serde_json::{Value, json};
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -55,6 +60,7 @@ pub struct ExploreData {
 pub struct AlbumDetail {
     pub summary: AlbumSummary,
     pub description: Option<String>,
+    pub background_url: Option<String>,
     pub tracks: Vec<Track>,
 }
 
@@ -63,6 +69,7 @@ pub struct AlbumDetail {
 pub struct ArtistDetail {
     pub summary: ArtistSummary,
     pub description: Option<String>,
+    pub background_url: Option<String>,
     pub top_songs: Vec<Track>,
     pub albums: Vec<AlbumSummary>,
     pub singles: Vec<AlbumSummary>,
@@ -73,6 +80,7 @@ pub struct ArtistDetail {
 pub struct PlaylistDetail {
     pub summary: PlaylistSummary,
     pub description: Option<String>,
+    pub background_url: Option<String>,
     pub tracks: Vec<Track>,
 }
 
@@ -119,10 +127,36 @@ impl YtmClient {
         Ok(())
     }
 
+    async fn post_browse(&self, browse_id: &str, params: Option<&str>) -> Result<Value, YtmError> {
+        let mut payload = json!({ "browseId": browse_id });
+        if let Some(p) = params {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("params".to_owned(), json!(p));
+            }
+        }
+        let resp = self
+            .inner
+            .session
+            .post_innertube_client("YTMUSIC", "/browse", payload)
+            .await?;
+        Ok(resp.json::<Value>().await.map_err(innertube_rs::InnertubeError::Network)?)
+    }
+
+    /// Fetches personalized or anonymous YouTube Music Home shelves (`FEmusic_home`), mood chips,
+    /// and the server-supplied top ambient background URL (`response.background`).
+    pub async fn home_feed(&self, params: Option<&str>) -> Result<HomeFeed, YtmError> {
+        let raw = self.post_browse("FEmusic_home", params).await?;
+        let feed = parse_music_home_response(&raw)?;
+        Ok(HomeFeed {
+            sections: home_sections_from_ytm(feed),
+            chips: extract_home_chips(&raw),
+            background_url: extract_background_url(&raw),
+        })
+    }
+
     /// Fetches personalized or anonymous YouTube Music Home shelves.
     pub async fn home(&self) -> Result<Vec<HomeSection>, YtmError> {
-        let feed = self.inner.music().get_home().await?;
-        Ok(home_sections_from_ytm(feed))
+        Ok(self.home_feed(None).await?.sections)
     }
 
     /// Fetches YouTube Music Explore charts, new releases, and moods.
@@ -170,7 +204,9 @@ impl YtmClient {
 
     /// Fetches full album metadata and tracklist.
     pub async fn album(&self, browse_id: &str) -> Result<AlbumDetail, YtmError> {
-        let view = self.inner.music().get_album(browse_id).await?;
+        let raw = self.post_browse(browse_id, None).await?;
+        let view = parse_music_album_response(browse_id, &raw)?;
+        let background_url = extract_background_url(&raw).or_else(|| view.thumbnail.clone());
         let artist = view.artist.or_else(|| {
             view.artists
                 .first()
@@ -186,13 +222,18 @@ impl YtmClient {
                 is_explicit: view.is_explicit,
             },
             description: view.description,
+            background_url,
             tracks: view.tracks.into_iter().map(track_from_ytm).collect(),
         })
     }
 
     /// Fetches full artist details, top songs, albums, and singles.
     pub async fn artist(&self, browse_id: &str) -> Result<ArtistDetail, YtmError> {
-        let page = self.inner.music().get_artist(browse_id).await?;
+        let clean_id = browse_id.trim_start_matches("ytchannel:").trim();
+        let clean_id = clean_id.strip_prefix("MPLA").unwrap_or(clean_id);
+        let raw = self.post_browse(clean_id, None).await?;
+        let page = parse_music_artist_response(clean_id, &raw)?;
+        let background_url = extract_background_url(&raw);
         Ok(ArtistDetail {
             summary: ArtistSummary {
                 browse_id: page.id,
@@ -201,6 +242,7 @@ impl YtmClient {
                 thumbnails: thumbnail_from_url(page.thumbnail),
             },
             description: page.description,
+            background_url,
             top_songs: page.top_songs.into_iter().map(track_from_ytm).collect(),
             albums: page.albums.into_iter().map(album_from_ytm).collect(),
             singles: page.singles.into_iter().map(album_from_ytm).collect(),
@@ -209,7 +251,14 @@ impl YtmClient {
 
     /// Fetches playlist details and tracks.
     pub async fn playlist(&self, playlist_id: &str) -> Result<PlaylistDetail, YtmError> {
-        let view = self.inner.music().get_playlist_details(playlist_id).await?;
+        let clean_browse_id = if playlist_id.starts_with("VL") {
+            playlist_id.to_owned()
+        } else {
+            format!("VL{playlist_id}")
+        };
+        let raw = self.post_browse(&clean_browse_id, None).await?;
+        let view = parse_music_playlist_details_response(playlist_id, &raw)?;
+        let background_url = extract_background_url(&raw).or_else(|| view.thumbnail.clone());
         Ok(PlaylistDetail {
             summary: PlaylistSummary {
                 browse_id: view.id,
@@ -219,6 +268,7 @@ impl YtmClient {
                 thumbnails: thumbnail_from_url(view.thumbnail),
             },
             description: view.description,
+            background_url,
             tracks: view.tracks.into_iter().map(track_from_ytm).collect(),
         })
     }
@@ -351,6 +401,68 @@ impl YtmClient {
     }
 }
 
+/// Extracts the highest-resolution `background.musicThumbnailRenderer` URL from a `/browse` payload.
+pub fn extract_background_url(raw: &Value) -> Option<String> {
+    let thumbs = raw
+        .pointer("/background/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(Value::as_array)?;
+    thumbs
+        .iter()
+        .filter_map(|t| {
+            let url = t.get("url").and_then(Value::as_str)?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let w = t.get("width").and_then(Value::as_u64).unwrap_or(1);
+            let h = t.get("height").and_then(Value::as_u64).unwrap_or(1);
+            Some((w.saturating_mul(h), url.to_owned()))
+        })
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, url)| url)
+}
+
+/// Extracts Home filter mood/category chips (`chipCloudRenderer.chips`) from a `/browse` payload.
+pub fn extract_home_chips(raw: &Value) -> Vec<HomeChip> {
+    let Some(chips) = raw
+        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/header/chipCloudRenderer/chips")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    chips
+        .iter()
+        .filter_map(|entry| {
+            let chip = entry.get("chipCloudChipRenderer")?;
+            let label = chip
+                .pointer("/text/runs")
+                .and_then(Value::as_array)
+                .map(|runs| {
+                    runs.iter()
+                        .filter_map(|r| r.get("text").and_then(Value::as_str))
+                        .collect::<String>()
+                })
+                .filter(|s| !s.is_empty())?;
+            let is_selected = chip
+                .get("isSelected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let params = if is_selected {
+                chip.pointer("/onDeselectedCommand/browseEndpoint/params")
+            } else {
+                chip.pointer("/navigationEndpoint/browseEndpoint/params")
+            }
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+            Some(HomeChip {
+                label,
+                params,
+                is_selected,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +479,70 @@ mod tests {
         };
         assert_eq!(stream.video_id, "vid");
         assert_eq!(stream.bitrate, 128_000);
+    }
+
+    #[test]
+    fn extracts_largest_background_url_and_mood_chips() {
+        let payload = json!({
+            "background": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [
+                            { "url": "https://example.com/small.jpg", "width": 60, "height": 60 },
+                            { "url": "https://example.com/hero.jpg", "width": 1500, "height": 844 }
+                        ]
+                    }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "header": {
+                                        "chipCloudRenderer": {
+                                            "chips": [
+                                                {
+                                                    "chipCloudChipRenderer": {
+                                                        "text": { "runs": [{ "text": "Workout" }] },
+                                                        "isSelected": false,
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "FEmusic_home", "params": "workout_p" }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "chipCloudChipRenderer": {
+                                                        "text": { "runs": [{ "text": "Relax" }] },
+                                                        "isSelected": true,
+                                                        "onDeselectedCommand": {
+                                                            "browseEndpoint": { "browseId": "FEmusic_home" }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        assert_eq!(
+            extract_background_url(&payload).as_deref(),
+            Some("https://example.com/hero.jpg")
+        );
+        let chips = extract_home_chips(&payload);
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].label, "Workout");
+        assert!(!chips[0].is_selected);
+        assert_eq!(chips[0].params.as_deref(), Some("workout_p"));
+        assert_eq!(chips[1].label, "Relax");
+        assert!(chips[1].is_selected);
+        assert_eq!(chips[1].params, None);
     }
 }

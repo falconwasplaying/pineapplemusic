@@ -3991,6 +3991,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "image",
  "md-icons",
  "pm-audio",
  "pm-core",

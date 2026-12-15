@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, RetainAllImageCache,
-    ScrollHandle, Window, actions, deferred, div, image_cache, point, prelude::*, px, size,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, RenderImage,
+    RetainAllImageCache, ScrollHandle, Window, actions, deferred, div, image_cache, point,
+    prelude::*, px, size,
 };
 use pm_audio::{AudioEngine, AudioEvent};
 use pm_core::{
-    AppConfig, HomeSection, Lyrics, PlaybackSnapshot, PlaybackStatus, PluginCommand, PluginEvent,
-    PluginHost, PluginMetadata, QueueState, SearchResults, Track,
+    AppConfig, HomeChip, HomeSection, Lyrics, PlaybackSnapshot, PlaybackStatus, PluginCommand,
+    PluginEvent, PluginHost, PluginMetadata, QueueState, SearchResults, Track,
 };
 use pm_plugins::{LyricsPlugin, download_track, find_downloaded_track, list_downloaded_files};
 use pm_ytm::{DeviceAndUserCode, ExploreData, OAuth2ClientID, YtmClient};
@@ -93,6 +94,9 @@ pub struct PineappleApp {
     config_dirty_since: Option<Instant>,
 
     pub(crate) home_sections: Vec<HomeSection>,
+    pub(crate) home_chips: Vec<HomeChip>,
+    pub(crate) home_background_url: Option<String>,
+    pub(crate) blurred_cover_bg: Option<(String, Arc<RenderImage>)>,
     pub(crate) explore_data: Option<ExploreData>,
     pub(crate) search_results: Option<SearchResults>,
     pub(crate) downloads: Vec<PathBuf>,
@@ -195,6 +199,9 @@ impl PineappleApp {
             last_lyric_active_idx: None,
             config_dirty_since: None,
             home_sections: Vec::new(),
+            home_chips: Vec::new(),
+            home_background_url: None,
+            blurred_cover_bg: None,
             explore_data: None,
             search_results: None,
             downloads,
@@ -381,9 +388,11 @@ impl PineappleApp {
                 self.ytm_connecting = false;
                 self.status_banner = Some(format!("InnerTube offline: {err}"));
             }
-            BackendMsg::HomeLoaded(Ok(sections)) => {
+            BackendMsg::HomeLoaded(Ok(feed)) => {
                 self.is_loading_feed = false;
-                self.home_sections = sections;
+                self.home_sections = feed.sections;
+                self.home_chips = feed.chips;
+                self.home_background_url = feed.background_url;
                 self.shelf_offsets.retain(|k, _| !k.starts_with("home_"));
             }
             BackendMsg::HomeLoaded(Err(err)) => {
@@ -411,7 +420,24 @@ impl PineappleApp {
                 self.is_loading_feed = false;
                 self.menu_open = false;
                 self.reset_main_scroll();
+                let blur_url = match &detail {
+                    DetailPage::Album(album) => album
+                        .background_url
+                        .clone()
+                        .or_else(|| album.summary.thumbnails.first().map(|t| t.url.clone())),
+                    DetailPage::Playlist(playlist) => playlist
+                        .background_url
+                        .clone()
+                        .or_else(|| playlist.summary.thumbnails.first().map(|t| t.url.clone())),
+                    DetailPage::Artist(_) => None,
+                };
+                if let Some(url) = blur_url {
+                    self.request_blurred_background(url);
+                }
                 self.detail_page = Some(detail);
+            }
+            BackendMsg::BlurredBackgroundReady { url, image } => {
+                self.blurred_cover_bg = Some((url, image));
             }
             BackendMsg::DetailLoaded(Err(err)) => {
                 self.is_loading_feed = false;
@@ -576,14 +602,77 @@ impl PineappleApp {
     }
 
     pub(crate) fn load_home(&mut self) {
+        self.load_home_with_params(None);
+    }
+
+    pub(crate) fn load_home_with_params(&mut self, params: Option<String>) {
         let Some(client) = self.ytm.clone() else {
             return;
         };
         self.is_loading_feed = true;
         let tx = self.backend_tx.clone();
         self.runtime.spawn(async move {
-            let res = client.home().await.map_err(|e| e.to_string());
+            let res = client
+                .home_feed(params.as_deref())
+                .await
+                .map_err(|e| e.to_string());
             let _ = tx.send(BackendMsg::HomeLoaded(res));
+        });
+    }
+
+    pub(crate) fn select_home_chip(&mut self, params: Option<String>, cx: &mut Context<Self>) {
+        self.nav_tab = NavTab::Home;
+        self.detail_page = None;
+        self.now_playing_open = false;
+        self.menu_open = false;
+        self.reset_main_scroll();
+        self.load_home_with_params(params);
+        cx.notify();
+    }
+
+    /// Reproduces `music.youtube.com`'s CSS `filter: blur(80px)` backdrop on album/playlist detail pages.
+    fn request_blurred_background(&self, url: String) {
+        if url.is_empty()
+            || self
+                .blurred_cover_bg
+                .as_ref()
+                .is_some_and(|(existing, _)| existing == &url)
+        {
+            return;
+        }
+        let client = self
+            .ytm
+            .as_ref()
+            .map(|y| y.http_client().clone())
+            .unwrap_or_default();
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let Ok(resp) = client.get(&url).send().await else {
+                return;
+            };
+            let Ok(bytes) = resp.bytes().await else {
+                return;
+            };
+            let rendered = tokio::task::spawn_blocking(move || {
+                let decoded = image::load_from_memory(&bytes).ok()?;
+                let resized = decoded.resize_to_fill(
+                    160,
+                    160,
+                    image::imageops::FilterType::Triangle,
+                );
+                let mut bgra = resized.fast_blur(12.0).to_rgba8();
+                for pixel in bgra.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                Some(Arc::new(RenderImage::new([image::Frame::new(bgra)])))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some(image) = rendered {
+                let _ = tx.send(BackendMsg::BlurredBackgroundReady { url, image });
+            }
         });
     }
 
@@ -1283,36 +1372,64 @@ impl Render for PineappleApp {
                 .min_h_0()
                 .flex()
                 .flex_row()
-                .child(
-                    div()
-                        .w(px(if self.sidebar_collapsed { 72.0 } else { 240.0 }))
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .when(!self.sidebar_collapsed, |el| el.bg(p.sidebar))
-                        .child(div().h(px(64.)).flex_shrink_0())
-                        .child(views::render_sidebar(self, cx)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(views::render_main_content(self, cx)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(64.))
-                        .child(views::render_topbar(self, cx)),
-                );
+                .bg(p.bg);
+
+            if self.sidebar_collapsed {
+                // Collapsed mini-guide floats transparently over the full-bleed 0..right ambient backdrop.
+                workspace = workspace
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(views::render_main_content(self, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(64.))
+                            .left_0()
+                            .bottom_0()
+                            .w(px(72.))
+                            .child(views::render_sidebar(self, cx)),
+                    );
+            } else {
+                workspace = workspace
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .bg(p.sidebar)
+                            .child(div().h(px(64.)).flex_shrink_0())
+                            .child(views::render_sidebar(self, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(views::render_main_content(self, window, cx)),
+                    );
+            }
+
+            workspace = workspace.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(64.))
+                    .child(views::render_topbar(self, cx)),
+            );
 
             if self.menu_open {
                 workspace = workspace.child(deferred(views::render_menu_overlay(self, cx)).with_priority(10));

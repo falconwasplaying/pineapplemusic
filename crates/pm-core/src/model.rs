@@ -129,6 +129,22 @@ pub struct HomeSection {
     pub playlists: Vec<PlaylistSummary>,
 }
 
+/// Mood or category chip returned by YouTube Music Home (`chipCloudRenderer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeChip {
+    pub label: String,
+    pub params: Option<String>,
+    pub is_selected: bool,
+}
+
+/// Structured Home browse payload including shelves, mood chips, and InnerTube ambient background URL.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeFeed {
+    pub sections: Vec<HomeSection>,
+    pub chips: Vec<HomeChip>,
+    pub background_url: Option<String>,
+}
+
 /// Single line of timed or plain lyrics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {

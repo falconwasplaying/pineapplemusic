@@ -119,26 +119,43 @@ fn pill_btn<V: 'static>(
 fn chip_pill(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
+    selected: bool,
     p: ThemePalette,
     on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
     cx: &mut Context<PineappleApp>,
 ) -> impl IntoElement {
+    let (bg, fg, border) = if selected {
+        (p.text, p.bg, p.text)
+    } else {
+        (rgba(0xffffff18), p.text, rgba(0xffffff1c))
+    };
+
     div()
         .id(id)
         .h(px(34.))
         .px_3p5()
         .rounded_lg()
-        .bg(rgba(0xffffff18))
+        .bg(bg)
         .border_1()
-        .border_color(rgba(0xffffff1c))
+        .border_color(border)
         .flex()
         .items_center()
         .justify_center()
         .text_xs()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(p.text)
+        .font_weight(if selected {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .text_color(fg)
         .cursor(CursorStyle::PointingHand)
-        .hover(|s| s.bg(rgba(0xffffff28)))
+        .hover(move |s| {
+            if selected {
+                s.opacity(0.9)
+            } else {
+                s.bg(rgba(0xffffff28))
+            }
+        })
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
         .child(label.into())
 }
@@ -869,11 +886,12 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
     }
 
     if collapsed {
+        let solid_rail = app.header_scrolled || app.now_playing_open;
         return div()
-            .w(px(72.))
-            .flex_1()
-            .min_h_0()
-            .bg(p.sidebar)
+            .size_full()
+            .when(solid_rail, |el| {
+                el.bg(p.sidebar).border_r_1().border_color(p.border)
+            })
             .px(px(6.))
             .py_2()
             .flex()
@@ -1081,8 +1099,85 @@ pub fn render_menu_overlay(
         .child(card)
 }
 
+fn render_ambient_layer(
+    source: impl Into<gpui::ImageSource>,
+    bg_h: f32,
+    scrim_h: f32,
+    p: ThemePalette,
+) -> AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(scrim_h))
+        .overflow_hidden()
+        .child(
+            img(source)
+                .w_full()
+                .h(px(bg_h))
+                .object_fit(ObjectFit::Cover),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0x00000099), 0.0),
+                    linear_color_stop(p.bg, 1.0),
+                )),
+        )
+        .into_any_element()
+}
+
+fn render_ambient_backdrop(app: &PineappleApp, vh: f32, p: ThemePalette) -> Option<AnyElement> {
+    let bg_h = (vh * 0.49).max(300.0);
+    let home_scrim_h = (vh * 0.50).max(bg_h + 4.0);
+
+    if let Some(detail) = &app.detail_page {
+        match detail {
+            DetailPage::Album(album) => {
+                let target_url = album
+                    .background_url
+                    .as_deref()
+                    .or_else(|| album.summary.thumbnails.first().map(|t| t.url.as_str()))?;
+                let (_, blurred) = app
+                    .blurred_cover_bg
+                    .as_ref()
+                    .filter(|(u, _)| u == target_url)?;
+                return Some(render_ambient_layer(blurred.clone(), bg_h, vh.max(bg_h + 4.0), p));
+            }
+            DetailPage::Playlist(playlist) => {
+                let target_url = playlist
+                    .background_url
+                    .as_deref()
+                    .or_else(|| playlist.summary.thumbnails.first().map(|t| t.url.as_str()))?;
+                let (_, blurred) = app
+                    .blurred_cover_bg
+                    .as_ref()
+                    .filter(|(u, _)| u == target_url)?;
+                return Some(render_ambient_layer(blurred.clone(), bg_h, vh.max(bg_h + 4.0), p));
+            }
+            DetailPage::Artist(artist) => {
+                let url = artist.background_url.as_deref()?;
+                return Some(render_ambient_layer(url.to_owned(), bg_h, home_scrim_h, p));
+            }
+        }
+    }
+
+    if app.nav_tab == NavTab::Home {
+        if let Some(url) = app.home_background_url.as_deref() {
+            return Some(render_ambient_layer(url.to_owned(), bg_h, home_scrim_h, p));
+        }
+    }
+
+    None
+}
+
 pub fn render_main_content(
     app: &PineappleApp,
+    window: &Window,
     cx: &mut Context<PineappleApp>,
 ) -> impl IntoElement {
     let p = app.palette;
@@ -1090,6 +1185,9 @@ pub fn render_main_content(
     if app.now_playing_open {
         return render_now_playing_page(app, cx).into_any_element();
     }
+
+    let vh = f32::from(window.viewport_size().height).max(600.0);
+    let ambient = render_ambient_backdrop(app, vh, p);
 
     let body = if let Some(detail) = &app.detail_page {
         render_detail_page(app, detail, cx).into_any_element()
@@ -1107,8 +1205,9 @@ pub fn render_main_content(
         }
     };
 
+    // Collapsed mini-guide floats over full-width scroll surface, so add 72 + 96 = 168px left padding.
     let (pad_left, pad_right) = if app.sidebar_collapsed {
-        (96.0, 56.0)
+        (168.0, 56.0)
     } else {
         (48.0, 48.0)
     };
@@ -1133,19 +1232,7 @@ pub fn render_main_content(
         .pl(px(pad_left))
         .pr(px(pad_right))
         .bg(p.bg)
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(260.))
-                .bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(rgba(0x4a192536), 0.0),
-                    linear_color_stop(rgba(0x00000000), 1.0),
-                )),
-        )
+        .when_some(ambient, |el, layer| el.child(layer))
         .when_some(app.status_banner.clone(), |el, banner| {
             el.child(
                 div()
@@ -1170,18 +1257,35 @@ fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl 
     let current_id = app.queue.current_track().map(|t| t.video_id.clone());
 
     let mut chips_row = div().flex().flex_row().flex_wrap().gap_2p5();
-    for (i, &topic) in QUICK_SEARCH_TOPICS.iter().enumerate() {
-        chips_row = chips_row.child(chip_pill(
-            SharedString::from(format!("quick_topic_{i}")),
-            topic,
-            p,
-            move |this, _, cx| {
-                this.search_input
-                    .update(cx, |input, cx| input.set_text(topic, cx));
-                this.submit_search(topic.to_owned(), cx);
-            },
-            cx,
-        ));
+    if app.home_chips.is_empty() {
+        for (i, &topic) in QUICK_SEARCH_TOPICS.iter().enumerate() {
+            chips_row = chips_row.child(chip_pill(
+                SharedString::from(format!("quick_topic_{i}")),
+                topic,
+                false,
+                p,
+                move |this, _, cx| {
+                    this.search_input
+                        .update(cx, |input, cx| input.set_text(topic, cx));
+                    this.submit_search(topic.to_owned(), cx);
+                },
+                cx,
+            ));
+        }
+    } else {
+        for (i, chip) in app.home_chips.iter().enumerate() {
+            let params = chip.params.clone();
+            chips_row = chips_row.child(chip_pill(
+                SharedString::from(format!("home_chip_{i}")),
+                chip.label.clone(),
+                chip.is_selected,
+                p,
+                move |this, _, cx| {
+                    this.select_home_chip(params.clone(), cx);
+                },
+                cx,
+            ));
+        }
     }
 
     let mut root = div().flex().flex_col().gap_8().child(chips_row);
@@ -1661,6 +1765,7 @@ fn render_detail_page(
                 p,
                 |this, _, cx| {
                     this.detail_page = None;
+                    this.reset_main_scroll();
                     cx.notify();
                 },
                 cx,
@@ -2362,9 +2467,15 @@ fn render_equalizer_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> 
 
     let mut presets_row = div().flex().flex_row().flex_wrap().gap_2();
     for (idx, preset) in EQ_PRESETS.iter().enumerate() {
+        let is_active = audio_cfg
+            .eq_gains_db
+            .iter()
+            .zip(preset.gains_db.iter())
+            .all(|(a, b)| (a - b).abs() < 0.01);
         presets_row = presets_row.child(chip_pill(
             SharedString::from(format!("eq_preset_{idx}")),
             preset.name,
+            is_active,
             p,
             move |this, _, cx| this.apply_eq_preset(idx, cx),
             cx,

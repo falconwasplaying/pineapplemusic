@@ -1,9 +1,11 @@
 //! Navigation state, detail pages, EQ presets, and async backend messages for `pm-app`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::icons::MaterialIcon;
-use pm_core::{HomeSection, SearchResults, Track};
+use gpui::RenderImage;
+use pm_core::{HomeFeed, SearchResults, Track};
 use pm_ytm::{
     AlbumDetail, ArtistDetail, DeviceAndUserCode, ExploreData, OAuth2ClientID, OAuth2Tokens,
     PlaylistDetail, YtmClient,
@@ -142,10 +144,14 @@ pub const EQ_PRESETS: &[EqPreset] = &[
 /// Messages sent from Tokio background tasks back to the GPUI view loop.
 pub enum BackendMsg {
     YtmReady(Result<YtmClient, String>),
-    HomeLoaded(Result<Vec<HomeSection>, String>),
+    HomeLoaded(Result<HomeFeed, String>),
     ExploreLoaded(Result<ExploreData, String>),
     SearchLoaded(Result<SearchResults, String>),
     DetailLoaded(Result<DetailPage, String>),
+    BlurredBackgroundReady {
+        url: String,
+        image: Arc<RenderImage>,
+    },
     RadioLoaded(Result<Vec<Track>, String>),
     StreamReady {
         video_id: String,
