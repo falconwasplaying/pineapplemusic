@@ -630,16 +630,22 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
     let search_pad_left = if collapsed { 8.0 } else { 48.0 };
 
     div()
+        .relative()
         .h(px(64.))
         .w_full()
         .flex_shrink_0()
-        .when(solid_topbar, |el| {
-            el.bg(p.bg).border_b_1().border_color(p.border)
-        })
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .when(solid_topbar, |el| {
+                    el.bg(p.bg).border_b_1().border_color(p.border)
+                }),
+        )
         .child(
             div()
                 .w(px(brand_w))
@@ -888,16 +894,22 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
     if collapsed {
         let solid_rail = app.header_scrolled || app.now_playing_open;
         return div()
+            .relative()
             .size_full()
-            .when(solid_rail, |el| {
-                el.bg(p.sidebar).border_r_1().border_color(p.border)
-            })
             .px(px(6.))
             .py_2()
             .flex()
             .flex_col()
             .items_center()
             .gap_1()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .when(solid_rail, |el| {
+                        el.bg(p.sidebar).border_r_1().border_color(p.border)
+                    }),
+            )
             .child(primary_list)
             .child(render_collapsed_tile(
                 "nav_collapsed_signin",
