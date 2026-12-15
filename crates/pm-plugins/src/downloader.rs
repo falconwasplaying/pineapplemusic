@@ -136,13 +136,17 @@ pub async fn download_track(
     let mut downloaded: u64 = 0;
 
     if stream.url.contains("googlevideo.com") {
-        const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+        const CHUNK_SIZE: u64 = 1024 * 1024;
         let mut total = stream.content_length.unwrap_or(0);
         if !stream.initial_bytes.is_empty() {
             file.write_all(&stream.initial_bytes).await?;
             downloaded = stream.initial_bytes.len() as u64;
         }
-        let mut chunk_index: u32 = u32::from(downloaded > 0);
+        let mut chunk_index: u32 = if downloaded > 65_536 {
+            2
+        } else {
+            u32::from(downloaded > 0)
+        };
 
         while total == 0 || downloaded < total {
             let end = if total > 0 {

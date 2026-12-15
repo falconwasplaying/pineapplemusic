@@ -22,7 +22,7 @@ use pm_core::{
 };
 use serde_json::{Value, json};
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::convert::{
     album_from_ytm, artist_from_ytm, home_sections_from_ytm, lyrics_from_ytm,
@@ -363,9 +363,10 @@ impl YtmClient {
 
     /// Resolves and verifies a playable MP4/AAC audio stream URL for `video_id`.
     ///
-    /// Probes each candidate stream URL via a 1 KB range check with the client-matched
-    /// `User-Agent` so blocked (`403`) or empty (`0`-byte) URLs transparently fall back
-    /// across unblocked player clients (`VISIONOS`, `ANDROID_VR`, `IOS`, `ANDROID`, `YTMUSIC`).
+    /// Probes each candidate stream URL across unblocked InnerTube clients (`VISIONOS`, `IOS`,
+    /// `AutoFallback`, `ANDROID_VR`, `ANDROID`, `YTMUSIC`) using a matching `User-Agent` and a
+    /// 64 KB + 1 KB continuation range check so clients that reject follow-up chunks fail fast
+    /// during resolution rather than stalling or dropping playback mid-track.
     pub async fn resolve_audio_stream(
         &self,
         video_id: &str,
@@ -417,7 +418,15 @@ impl YtmClient {
             }
 
             match self.probe_stream_readable(&mut stream).await {
-                Ok(()) => return Ok(stream),
+                Ok(()) => {
+                    info!(
+                        video_id,
+                        source,
+                        prebuffered_bytes = stream.initial_bytes.len(),
+                        "selected verified audio stream"
+                    );
+                    return Ok(stream);
+                }
                 Err(reason) => {
                     warn!(
                         video_id,
@@ -462,11 +471,16 @@ impl YtmClient {
         Ok(fmt)
     }
 
-    async fn probe_stream_readable(&self, stream: &mut ResolvedAudioStream) -> Result<(), String> {
-        const PROBE_END_BYTE: u64 = 65_535;
-        let is_googlevideo = stream.url.contains("googlevideo.com");
+    async fn fetch_probe_range(
+        &self,
+        stream: &ResolvedAudioStream,
+        is_googlevideo: bool,
+        start: u64,
+        end: u64,
+        rn: u32,
+    ) -> Result<(Option<u64>, Vec<u8>), String> {
         let probe_url = if is_googlevideo {
-            append_youtube_range(&stream.url, 0, PROBE_END_BYTE, 0)
+            append_youtube_range(&stream.url, start, end, rn)
         } else {
             stream.url.clone()
         };
@@ -474,39 +488,64 @@ impl YtmClient {
         let mut req = stream_get_request(self.http_client(), &probe_url, stream.user_agent)
             .timeout(Duration::from_secs(4));
         if !is_googlevideo {
-            req = req.header(reqwest::header::RANGE, format!("bytes=0-{PROBE_END_BYTE}"));
+            req = req.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
         }
 
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("probe request failed: {e}"))?;
+            .map_err(|e| format!("probe request failed (rn={rn}): {e}"))?;
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(format!("HTTP {status}"));
+            return Err(format!("HTTP {status} (rn={rn})"));
         }
 
-        if stream.content_length.is_none()
-            && let Some(cr) = resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|h| h.to_str().ok())
-            && let Some(total) = cr
-                .rsplit('/')
-                .next()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-        {
-            stream.content_length = Some(total);
-        }
+        let discovered_total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|cr| cr.rsplit('/').next())
+            .and_then(|s| s.trim().parse::<u64>().ok());
 
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| format!("probe read failed: {e}"))?;
+            .map_err(|e| format!("probe read failed (rn={rn}): {e}"))?;
         if bytes.is_empty() {
-            return Err("empty 0-byte response body".to_owned());
+            return Err(format!("empty 0-byte response body (rn={rn})"));
         }
-        stream.initial_bytes = bytes.to_vec();
+
+        Ok((discovered_total, bytes.to_vec()))
+    }
+
+    async fn probe_stream_readable(&self, stream: &mut ResolvedAudioStream) -> Result<(), String> {
+        const PROBE_END_BYTE: u64 = 65_535;
+        let is_googlevideo = stream.url.contains("googlevideo.com");
+        let (discovered_total, mut prefix) = self
+            .fetch_probe_range(stream, is_googlevideo, 0, PROBE_END_BYTE, 0)
+            .await?;
+
+        if stream.content_length.is_none() {
+            stream.content_length = discovered_total;
+        }
+
+        // Verify that follow-up range requests also work before accepting the candidate; clients
+        // such as ANDROID_VR often pass byte 0 (`rn=0`) but return 403/EOF on chunk 1 (`rn=1`).
+        let first_len = prefix.len() as u64;
+        if is_googlevideo
+            && first_len == PROBE_END_BYTE + 1
+            && stream.content_length.is_none_or(|len| len > first_len)
+        {
+            let cont_end = stream
+                .content_length
+                .map_or(first_len + 1023, |len| (first_len + 1023).min(len - 1));
+            let (_total2, tail) = self
+                .fetch_probe_range(stream, true, first_len, cont_end, 1)
+                .await?;
+            prefix.extend_from_slice(&tail);
+        }
+
+        stream.initial_bytes = prefix;
         Ok(())
     }
 
@@ -550,20 +589,20 @@ fn stream_client_strategies(authenticated: bool) -> &'static [StreamStrategy] {
     if authenticated {
         &[
             StreamStrategy::Explicit("YTMUSIC"),
-            StreamStrategy::Explicit("ANDROID_VR"),
+            StreamStrategy::Explicit("VISIONOS"),
             StreamStrategy::Explicit("IOS"),
             StreamStrategy::AutoFallback,
+            StreamStrategy::Explicit("ANDROID_VR"),
             StreamStrategy::Explicit("ANDROID"),
-            StreamStrategy::Explicit("VISIONOS"),
         ]
     } else {
-        // Put fast, unblocked direct clients ahead of `VISIONOS`/`AutoFallback` to avoid stalling on resets.
+        // Prioritize VISIONOS/IOS adaptive formats directly, avoiding PO-token-blocked clients first.
         &[
-            StreamStrategy::Explicit("ANDROID_VR"),
-            StreamStrategy::Explicit("IOS"),
-            StreamStrategy::Explicit("ANDROID"),
-            StreamStrategy::AutoFallback,
             StreamStrategy::Explicit("VISIONOS"),
+            StreamStrategy::Explicit("IOS"),
+            StreamStrategy::AutoFallback,
+            StreamStrategy::Explicit("ANDROID_VR"),
+            StreamStrategy::Explicit("ANDROID"),
             StreamStrategy::Explicit("YTMUSIC"),
         ]
     }
@@ -675,7 +714,11 @@ mod tests {
         );
         assert_eq!(
             stream_client_strategies(false)[0],
-            StreamStrategy::Explicit("ANDROID_VR")
+            StreamStrategy::Explicit("VISIONOS")
+        );
+        assert_eq!(
+            stream_client_strategies(false)[1],
+            StreamStrategy::Explicit("IOS")
         );
         assert_eq!(
             stream_client_strategies(true)[0],

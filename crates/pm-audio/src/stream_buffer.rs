@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use futures_util::StreamExt;
+use tracing::error;
 
 struct BufferInner {
     data: Vec<u8>,
@@ -24,6 +25,10 @@ impl StreamHandle {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.notify.notify_all();
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.inner.lock().unwrap().error.clone()
     }
 
     /// Blocks until at least 1 payload byte arrives, the stream is cancelled, or an HTTP/IO error occurs.
@@ -160,8 +165,8 @@ impl ProgressiveAudioReader {
 
         let writer = shared.clone();
         runtime.spawn(async move {
-            // Large 2 MB chunks minimize sequential HTTP round-trips while keeping quick recovery.
-            const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+            // 1 MB chunks balance fast HTTP/2 chunk delivery against minimal round-trips.
+            const CHUNK_SIZE: u64 = 1024 * 1024;
             let result: Result<(), String> = async {
                 let is_googlevideo = url.contains("googlevideo.com");
                 if !is_googlevideo {
@@ -196,7 +201,11 @@ impl ProgressiveAudioReader {
 
                 let mut total = content_length.unwrap_or(0);
                 let mut downloaded = seeded_len;
-                let mut chunk_index: u32 = u32::from(seeded_len > 0);
+                let mut chunk_index: u32 = if seeded_len > 65_536 {
+                    2
+                } else {
+                    u32::from(seeded_len > 0)
+                };
                 let mut chunk_retries: u8 = 0;
 
                 loop {
@@ -214,9 +223,12 @@ impl ProgressiveAudioReader {
                         .await;
                     let mut resp = match resp_res {
                         Ok(r) => r,
-                        Err(_e) if chunk_retries == 0 => {
+                        Err(_e) if chunk_retries < 2 => {
                             chunk_retries += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                150 * u64::from(chunk_retries),
+                            ))
+                            .await;
                             continue;
                         }
                         Err(e) => return Err(format!("stream request failed: {e}")),
@@ -237,7 +249,10 @@ impl ProgressiveAudioReader {
                             resp = plain;
                             is_full_fallback = true;
                         } else {
-                            return Err(format!("stream HTTP status {}", resp.status()));
+                            return Err(format!(
+                                "stream HTTP status {} at byte {downloaded}",
+                                resp.status()
+                            ));
                         }
                     }
 
@@ -265,7 +280,7 @@ impl ProgressiveAudioReader {
                             }
                         }
                         Err(_err)
-                            if chunk_retries == 0 && !writer.cancelled.load(Ordering::SeqCst) =>
+                            if chunk_retries < 2 && !writer.cancelled.load(Ordering::SeqCst) =>
                         {
                             // Resume cleanly from the exact byte already committed to `guard.data`.
                             chunk_retries += 1;
@@ -273,7 +288,10 @@ impl ProgressiveAudioReader {
                                 let guard = writer.inner.lock().unwrap();
                                 guard.data.len() as u64
                             };
-                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                150 * u64::from(chunk_retries),
+                            ))
+                            .await;
                         }
                         Err(err) => return Err(err),
                     }
@@ -282,6 +300,11 @@ impl ProgressiveAudioReader {
             }
             .await;
 
+            if let Err(ref msg) = result
+                && !writer.cancelled.load(Ordering::SeqCst)
+            {
+                error!(error = %msg, "HTTP audio stream background download failed");
+            }
             let mut guard = writer.inner.lock().unwrap();
             match result {
                 Ok(()) => {
@@ -333,10 +356,8 @@ impl Read for ProgressiveAudioReader {
             if self.shared.cancelled.load(Ordering::SeqCst) {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream cancelled"));
             }
-            if let Some(ref err) = guard.error {
-                return Err(io::Error::other(err.clone()));
-            }
 
+            // Serve all valid buffered bytes before surfacing a subsequent chunk download error.
             let pos = self.pos as usize;
             if pos < guard.data.len() {
                 let available = &guard.data[pos..];
@@ -344,6 +365,10 @@ impl Read for ProgressiveAudioReader {
                 buf[..to_copy].copy_from_slice(&available[..to_copy]);
                 self.pos += to_copy as u64;
                 return Ok(to_copy);
+            }
+
+            if let Some(ref err) = guard.error {
+                return Err(io::Error::other(err.clone()));
             }
 
             if guard.finished {
@@ -477,5 +502,35 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, seed);
+    }
+
+    #[test]
+    fn reader_drains_buffered_bytes_before_surfacing_background_error() {
+        let shared = Arc::new(StreamHandle {
+            inner: Mutex::new(BufferInner {
+                data: b"buffered-prefix".to_vec(),
+                expected_len: Some(64),
+                finished: true,
+                error: Some("stream HTTP status 403 Forbidden".to_owned()),
+            }),
+            notify: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+        });
+        assert_eq!(
+            shared.error().as_deref(),
+            Some("stream HTTP status 403 Forbidden")
+        );
+
+        let mut reader = ProgressiveAudioReader {
+            shared,
+            pos: 0,
+        };
+        let mut head = [0_u8; 15];
+        reader.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"buffered-prefix");
+
+        let mut tail = [0_u8; 4];
+        let err = reader.read(&mut tail).unwrap_err();
+        assert!(err.to_string().contains("403 Forbidden"));
     }
 }

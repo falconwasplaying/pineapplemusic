@@ -498,7 +498,13 @@ fn worker_loop(
                         *shared.active_player.lock().unwrap() = None;
                         set_status(&shared, PlaybackStatus::Stopped);
                         dsp.clear_spectrum();
-                        let _ = event_tx.send(AudioEvent::TrackEnded);
+                        let stream_err = active_stream.take().and_then(|s| s.error());
+                        if let Some(err) = stream_err {
+                            error!(%err, "HTTP audio stream ended prematurely");
+                            let _ = event_tx.send(AudioEvent::Error(err));
+                        } else {
+                            let _ = event_tx.send(AudioEvent::TrackEnded);
+                        }
                     }
                 }
             }
