@@ -56,10 +56,13 @@ pub enum MaterialIcon {
     Settings,
     Person,
     MoreVert,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
 }
 
 impl MaterialIcon {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 50] = [
         Self::Home,
         Self::HomeFilled,
         Self::Explore,
@@ -107,6 +110,9 @@ impl MaterialIcon {
         Self::Settings,
         Self::Person,
         Self::MoreVert,
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowRestore,
     ];
 
     /// Virtual GPUI asset path passed to `gpui::svg().path(...)`.
@@ -159,6 +165,9 @@ impl MaterialIcon {
             Self::Settings => "icons/settings.svg",
             Self::Person => "icons/person.svg",
             Self::MoreVert => "icons/more_vert.svg",
+            Self::WindowMinimize => "icons/window_minimize.svg",
+            Self::WindowMaximize => "icons/window_maximize.svg",
+            Self::WindowRestore => "icons/window_restore.svg",
         }
     }
 
@@ -212,6 +221,9 @@ impl MaterialIcon {
             Self::Settings => rounded::ICON_SETTINGS,
             Self::Person => rounded::ICON_PERSON,
             Self::MoreVert => rounded::ICON_MORE_VERT,
+            Self::WindowMinimize => rounded::ICON_REMOVE,
+            Self::WindowMaximize => rounded::ICON_CROP_SQUARE,
+            Self::WindowRestore => rounded::ICON_FILTER_NONE,
         }
     }
 

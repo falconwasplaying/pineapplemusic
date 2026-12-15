@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, RenderImage,
-    RetainAllImageCache, ScrollHandle, Window, actions, deferred, div, image_cache, point,
-    prelude::*, px, size,
+    RetainAllImageCache, ScrollHandle, Window, WindowBounds, actions, deferred, div, image_cache,
+    point, prelude::*, px, size,
 };
 use pm_audio::{AudioEngine, AudioEvent};
 use pm_core::{
@@ -92,6 +92,8 @@ pub struct PineappleApp {
     pub(crate) lyrics: Option<(String, Lyrics)>,
     last_lyric_active_idx: Option<usize>,
     config_dirty_since: Option<Instant>,
+    window_bounds_ready_at: Instant,
+    pub(crate) last_maximized: bool,
 
     pub(crate) home_sections: Vec<HomeSection>,
     pub(crate) home_chips: Vec<HomeChip>,
@@ -123,6 +125,7 @@ impl PineappleApp {
         plugin_host: Arc<PluginHost>,
         lyrics_plugin: Arc<LyricsPlugin>,
         plugin_cmd_rx: mpsc::UnboundedReceiver<PluginCommand>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let palette = ThemePalette::from_config(&config.theme);
@@ -163,6 +166,7 @@ impl PineappleApp {
         let bar_snapshot = snapshot.clone();
         let player_bar = cx.new(|_| PlaybackBarView::new(app_weak, bar_snapshot, palette));
         let spectrum_view = cx.new(|_| SpectrumView::new(palette));
+        let last_maximized = config.window.maximized;
 
         let app = Self {
             runtime,
@@ -198,6 +202,8 @@ impl PineappleApp {
             lyrics: None,
             last_lyric_active_idx: None,
             config_dirty_since: None,
+            window_bounds_ready_at: Instant::now() + Duration::from_millis(600),
+            last_maximized,
             home_sections: Vec::new(),
             home_chips: Vec::new(),
             home_background_url: None,
@@ -215,6 +221,12 @@ impl PineappleApp {
 
         app.spawn_event_pump(backend_rx, audio_rx, plugin_cmd_rx, cx);
         app.connect_ytm(None);
+        cx.observe_window_bounds(window, |this, window, cx| {
+            if this.record_window_bounds(window, false) {
+                cx.notify();
+            }
+        })
+        .detach();
         app
     }
 
@@ -1290,14 +1302,66 @@ impl PineappleApp {
         cx.notify();
     }
 
-    pub(crate) fn toggle_mini_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mini_mode = !self.mini_mode;
-        self.menu_open = false;
+    pub(crate) fn record_window_bounds(&mut self, window: &Window, force: bool) -> bool {
         if self.mini_mode {
+            return false;
+        }
+        let now_maximized = window.is_maximized();
+        let maximized_flipped = now_maximized != self.last_maximized;
+        self.last_maximized = now_maximized;
+
+        // Avoid persisting transitional bounds while initial SetWindowPlacement/ShowWindowAsync settles.
+        if !force && Instant::now() < self.window_bounds_ready_at {
+            return maximized_flipped;
+        }
+
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) => (b, true),
+            WindowBounds::Fullscreen(b) => (b, self.config.window.maximized),
+        };
+        self.last_maximized = maximized;
+
+        let nx = f32::from(bounds.origin.x);
+        let ny = f32::from(bounds.origin.y);
+        let nw = f32::from(bounds.size.width).max(640.0);
+        let nh = f32::from(bounds.size.height).max(480.0);
+
+        let cur = &self.config.window;
+        let changed = cur.x.is_none_or(|ox| (ox - nx).abs() > 0.5)
+            || cur.y.is_none_or(|oy| (oy - ny).abs() > 0.5)
+            || (cur.width - nw).abs() > 0.5
+            || (cur.height - nh).abs() > 0.5
+            || cur.maximized != maximized;
+
+        if changed {
+            self.config.window.x = Some(nx);
+            self.config.window.y = Some(ny);
+            self.config.window.width = nw;
+            self.config.window.height = nh;
+            self.config.window.maximized = maximized;
+            self.mark_config_dirty();
+        }
+        maximized_flipped
+    }
+
+    pub(crate) fn flush_config_now(&mut self) {
+        self.config_dirty_since = None;
+        self.save_config();
+    }
+
+    pub(crate) fn toggle_mini_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mini_mode {
+            self.record_window_bounds(window, true);
+            self.flush_config_now();
+            self.mini_mode = true;
             window.resize(size(px(520.0), px(140.0)));
         } else {
-            window.resize(size(px(1180.0), px(760.0)));
+            self.mini_mode = false;
+            let (w, h) = self.config.window.clamped_size();
+            window.resize(size(px(w), px(h)));
         }
+        self.menu_open = false;
         self.sync_live_views(cx);
         cx.notify();
     }
@@ -1328,10 +1392,9 @@ impl PineappleApp {
         self.toggle_mute(cx);
     }
 
-    fn action_quit(&mut self, _: &QuitApp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.config_dirty_since.take().is_some() {
-            self.save_config();
-        }
+    fn action_quit(&mut self, _: &QuitApp, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_window_bounds(window, true);
+        self.flush_config_now();
         cx.quit();
     }
 }
@@ -1428,7 +1491,7 @@ impl Render for PineappleApp {
                     .left_0()
                     .right_0()
                     .h(px(64.))
-                    .child(views::render_topbar(self, cx)),
+                    .child(views::render_topbar(self, window, cx)),
             );
 
             if self.menu_open {

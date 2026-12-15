@@ -3,8 +3,9 @@
 
 use gpui::{
     AnyElement, Context, CursorStyle, Div, ElementId, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div,
-    img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px, rgb, rgba,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
+    WindowControlArea, div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
+    rgb, rgba,
 };
 use pm_core::config::EQ_BAND_FREQUENCIES_HZ;
 use pm_core::{
@@ -620,14 +621,42 @@ fn render_carousel_shelf(
         )
 }
 
-/// Top `64px` YouTube Music header: transparent at scroll top, solid `#030303` + hairline when scrolled.
-pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
+fn window_caption_btn(
+    id: impl Into<ElementId>,
+    icon: MaterialIcon,
+    icon_px: f32,
+    width_px: f32,
+    area: WindowControlArea,
+    hover_bg: gpui::Rgba,
+    p: ThemePalette,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(width_px))
+        .h(px(36.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::Arrow)
+        .hover(move |s| s.bg(hover_bg))
+        .window_control_area(area)
+        .child(material_icon(icon, icon_px, p.text))
+}
+
+/// Top `64px` custom client titlebar & YouTube Music header: transparent unscrolled, `#030303` + hairline when scrolled.
+pub fn render_topbar(
+    app: &PineappleApp,
+    window: &Window,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
     let p = app.palette;
     let is_authed = app.ytm.as_ref().is_some_and(|y| y.is_authenticated());
     let collapsed = app.sidebar_collapsed;
     let solid_topbar = app.header_scrolled || app.now_playing_open;
     let brand_w = if collapsed { 160.0 } else { 240.0 };
     let search_pad_left = if collapsed { 8.0 } else { 48.0 };
+    let is_maximized = window.is_maximized() || app.last_maximized;
 
     div()
         .relative()
@@ -637,7 +666,6 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
         .child(
             div()
                 .absolute()
@@ -648,16 +676,23 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
         )
         .child(
             div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right(px(140.))
+                .h(px(10.))
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .child(
+            div()
                 .w(px(brand_w))
                 .h_full()
                 .flex_shrink_0()
                 .when(!collapsed && !solid_topbar, |el| el.bg(p.sidebar))
                 .pl(px(16.))
-                .pr_4()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_3()
                 .child(ghost_icon_btn(
                     "topbar_menu",
                     MaterialIcon::Menu,
@@ -668,6 +703,13 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                     |this, _, cx| this.toggle_sidebar(cx),
                     cx,
                 ))
+                .child(
+                    div()
+                        .w(px(12.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .window_control_area(WindowControlArea::Drag),
+                )
                 .child(
                     div()
                         .id("topbar_brand")
@@ -696,55 +738,67 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                                 .text_color(p.text)
                                 .child("Music"),
                         ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
                 ),
+        )
+        .child(
+            div()
+                .w(px(search_pad_left))
+                .h_full()
+                .flex_shrink_0()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .child(
+            div()
+                .w(px(480.))
+                .flex_shrink_1()
+                .min_w(px(180.))
+                .h(px(40.))
+                .px_3p5()
+                .rounded_lg()
+                .bg(rgba(0xffffff16))
+                .border_1()
+                .border_color(rgba(0xffffff20))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .id("topbar_search_icon")
+                        .cursor(CursorStyle::PointingHand)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let query = this.search_input.read(cx).text().to_owned();
+                            this.submit_search(query, cx);
+                        }))
+                        .child(material_icon(
+                            if app.is_searching {
+                                MaterialIcon::Refresh
+                            } else {
+                                MaterialIcon::Search
+                            },
+                            18.0,
+                            p.text_muted,
+                        )),
+                )
+                .child(div().flex_1().min_w_0().child(app.search_input.clone())),
         )
         .child(
             div()
                 .flex_1()
-                .min_w_0()
-                .pl(px(search_pad_left))
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(480.))
-                        .h(px(40.))
-                        .px_3p5()
-                        .rounded_lg()
-                        .bg(rgba(0xffffff16))
-                        .border_1()
-                        .border_color(rgba(0xffffff20))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .id("topbar_search_icon")
-                                .cursor(CursorStyle::PointingHand)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let query = this.search_input.read(cx).text().to_owned();
-                                    this.submit_search(query, cx);
-                                }))
-                                .child(material_icon(
-                                    if app.is_searching {
-                                        MaterialIcon::Refresh
-                                    } else {
-                                        MaterialIcon::Search
-                                    },
-                                    18.0,
-                                    p.text_muted,
-                                )),
-                        )
-                        .child(div().flex_1().min_w_0().child(app.search_input.clone())),
-                ),
+                .min_w(px(12.))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
         )
         .child(
             div()
-                .pr_5()
-                .pl_4()
+                .pr_2()
+                .h_full()
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
@@ -789,6 +843,45 @@ pub fn render_topbar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl
                     p,
                     |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
                     cx,
+                )),
+        )
+        .child(
+            div()
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_start()
+                .child(window_caption_btn(
+                    "win_btn_min",
+                    MaterialIcon::WindowMinimize,
+                    16.0,
+                    44.0,
+                    WindowControlArea::Min,
+                    rgba(0xffffff1a),
+                    p,
+                ))
+                .child(window_caption_btn(
+                    "win_btn_max",
+                    if is_maximized {
+                        MaterialIcon::WindowRestore
+                    } else {
+                        MaterialIcon::WindowMaximize
+                    },
+                    14.0,
+                    44.0,
+                    WindowControlArea::Max,
+                    rgba(0xffffff1a),
+                    p,
+                ))
+                .child(window_caption_btn(
+                    "win_btn_close",
+                    MaterialIcon::Close,
+                    16.0,
+                    46.0,
+                    WindowControlArea::Close,
+                    rgb(0xe81123),
+                    p,
                 )),
         )
 }
@@ -1043,7 +1136,7 @@ pub fn render_menu_overlay(
         .id("overflow_menu_card")
         .absolute()
         .top(px(58.))
-        .right(px(20.))
+        .right(px(152.))
         .w(px(244.))
         .py_2()
         .rounded_xl()
@@ -2901,6 +2994,7 @@ pub fn render_mini_player(
     };
 
     div()
+        .relative()
         .size_full()
         .p_3()
         .bg(p.player_bar)
@@ -2918,23 +3012,32 @@ pub fn render_mini_player(
                 .gap_1()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(p.text)
-                        .truncate()
-                        .child(SharedString::from(title)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .truncate()
-                        .child(SharedString::from(artist)),
+                        .w_full()
+                        .window_control_area(WindowControlArea::Drag)
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text)
+                                .truncate()
+                                .child(SharedString::from(title)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .truncate()
+                                .child(SharedString::from(artist)),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .items_center()
                         .gap_1()
                         .child(ghost_icon_btn(
                             "mini_prev",
@@ -2976,6 +3079,36 @@ pub fn render_mini_player(
                             |this, window, cx| this.toggle_mini_mode(window, cx),
                             cx,
                         )),
+                ),
+        )
+        .child(
+            div()
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_start()
+                .child(
+                    div()
+                        .id("mini_win_min")
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgba(0xffffff1a)))
+                        .window_control_area(WindowControlArea::Min)
+                        .child(material_icon(MaterialIcon::WindowMinimize, 14.0, p.text)),
+                )
+                .child(
+                    div()
+                        .id("mini_win_close")
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgb(0xe81123)))
+                        .window_control_area(WindowControlArea::Close)
+                        .child(material_icon(MaterialIcon::Close, 14.0, p.text)),
                 ),
         )
 }

@@ -4,7 +4,9 @@ pub mod config;
 pub mod model;
 pub mod plugin;
 
-pub use config::{AppConfig, AudioConfig, AudioQuality, PluginEntryConfig, ThemeConfig};
+pub use config::{
+    AppConfig, AudioConfig, AudioQuality, PluginEntryConfig, ThemeConfig, WindowConfig,
+};
 pub use model::{
     AlbumRef, AlbumSummary, ArtistRef, ArtistSummary, HomeChip, HomeFeed, HomeSection, LyricLine,
     Lyrics, PlaybackSnapshot, PlaybackStatus, PlaylistSummary, QueueState, RepeatMode,

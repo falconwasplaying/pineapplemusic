@@ -94,12 +94,45 @@ pub struct PluginEntryConfig {
     pub settings: serde_json::Value,
 }
 
+/// Persisted desktop window geometry and maximized state across restarts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowConfig {
+    /// Last non-maximized window X origin in logical screen coordinates (`None` = center).
+    pub x: Option<f32>,
+    /// Last non-maximized window Y origin in logical screen coordinates (`None` = center).
+    pub y: Option<f32>,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: 1180.0,
+            height: 760.0,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowConfig {
+    /// Returns sane minimum-enforced logical window dimensions (`>= 640x480`).
+    pub fn clamped_size(&self) -> (f32, f32) {
+        (self.width.max(640.0), self.height.max(480.0))
+    }
+}
+
 /// Top-level persisted application configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub audio: AudioConfig,
     pub theme: ThemeConfig,
+    pub window: WindowConfig,
     pub downloads_dir: Option<PathBuf>,
     pub plugins: BTreeMap<String, PluginEntryConfig>,
 }
@@ -126,6 +159,7 @@ impl Default for AppConfig {
         Self {
             audio: AudioConfig::default(),
             theme: ThemeConfig::default(),
+            window: WindowConfig::default(),
             downloads_dir: None,
             plugins,
         }
@@ -216,6 +250,13 @@ mod tests {
         cfg.audio.volume = 0.42;
         cfg.audio.eq_enabled = true;
         cfg.audio.eq_gains_db[0] = 4.5;
+        cfg.window = WindowConfig {
+            x: Some(120.0),
+            y: Some(64.0),
+            width: 1280.0,
+            height: 800.0,
+            maximized: true,
+        };
         cfg.set_plugin_enabled("discord_rpc", true);
 
         cfg.save(&path).expect("save should succeed");
