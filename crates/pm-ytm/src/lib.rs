@@ -2,6 +2,7 @@
 
 pub mod convert;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,8 +11,10 @@ use innertube_rs::endpoints::music::{
     parse_music_album_response, parse_music_artist_response, parse_music_home_response,
     parse_music_playlist_details_response,
 };
+use innertube_rs::endpoints::player::{resolve_stream_url_full, select_format};
 use innertube_rs::{
-    FormatFilter, FormatType, Innertube, MusicSearchFilter, QualityPreference, SessionOptions,
+    FormatFilter, FormatType, GetVideoInfoOptions, Innertube, MusicSearchFilter, QualityPreference,
+    SessionOptions,
 };
 use pm_core::{
     AlbumSummary, ArtistSummary, AudioQuality, HomeChip, HomeFeed, HomeSection, Lyrics,
@@ -34,6 +37,8 @@ pub enum YtmError {
     Innertube(#[from] innertube_rs::InnertubeError),
     #[error("resolved stream format did not include a playable URL")]
     MissingStreamUrl,
+    #[error("all stream candidates were rejected or empty: {0}")]
+    StreamUnreachable(String),
 }
 
 /// Resolved direct audio stream URL and format metadata for playback or download.
@@ -41,10 +46,48 @@ pub enum YtmError {
 pub struct ResolvedAudioStream {
     pub video_id: String,
     pub url: String,
+    pub user_agent: &'static str,
     pub mime_type: String,
     pub bitrate: u64,
     pub content_length: Option<u64>,
     pub duration: Option<Duration>,
+}
+
+/// Maps a resolved YouTube CDN URL's `c=<CLIENT>` parameter to the matching `User-Agent`.
+pub fn stream_user_agent(url: &str) -> &'static str {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        if let Some((_, client_val)) = parsed.query_pairs().find(|(k, _)| k == "c") {
+            match client_val.as_ref() {
+                "ANDROID" => return innertube_rs::constants::clients::ANDROID_USER_AGENT,
+                "ANDROID_VR" => return innertube_rs::constants::clients::ANDROID_VR_USER_AGENT,
+                "IOS" => return innertube_rs::constants::clients::IOS_USER_AGENT,
+                "VISIONOS" => return innertube_rs::constants::clients::VISIONOS_USER_AGENT,
+                "MWEB" => return innertube_rs::constants::clients::MWEB_USER_AGENT,
+                _ => {}
+            }
+        }
+    }
+    innertube_rs::constants::DEFAULT_USER_AGENT
+}
+
+/// Appends YouTube `videoplayback` query-string range parameters (`&range=start-end&rn=idx`).
+pub fn append_youtube_range(url: &str, start: u64, end: u64, rn: u32) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}range={start}-{end}&rn={rn}")
+}
+
+/// Applies YouTube CDN client `User-Agent` and browser headers onto a stream HTTP request.
+pub fn stream_get_request(
+    client: &reqwest::Client,
+    url: &str,
+    user_agent: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
+        .header(reqwest::header::ACCEPT, "*/*")
 }
 
 /// Explore feed data containing top songs, new releases, and mood/genre tags.
@@ -315,10 +358,11 @@ impl YtmClient {
         Ok(page.songs.into_iter().map(track_from_ytm).collect())
     }
 
-    /// Resolves a playable audio-only stream URL for `video_id`.
+    /// Resolves and verifies a playable MP4/AAC audio stream URL for `video_id`.
     ///
-    /// Prefers `mp4` (AAC) first so `symphonia`/`rodio` can decode it natively without external
-    /// codecs, falling back across the generic player client and any audio container if needed.
+    /// Probes each candidate stream URL via a 1 KB range check with the client-matched
+    /// `User-Agent` so blocked (`403`) or empty (`0`-byte) URLs transparently fall back
+    /// across unblocked player clients (`VISIONOS`, `ANDROID_VR`, `IOS`, `ANDROID`, `YTMUSIC`).
     pub async fn resolve_audio_stream(
         &self,
         video_id: &str,
@@ -329,49 +373,135 @@ impl YtmClient {
             AudioQuality::Low => QualityPreference::Lowest,
         };
 
-        let candidates = [
-            FormatFilter {
-                format_type: FormatType::AudioOnly,
-                quality: pref.clone(),
-                container: Some("mp4".to_owned()),
-            },
-            FormatFilter {
-                format_type: FormatType::AudioOnly,
-                quality: pref,
-                container: None,
-            },
-        ];
+        // `rodio`/`symphonia` in `pm-audio` decodes MP4/AAC natively (no WebM/Opus demuxer).
+        let filter = FormatFilter {
+            format_type: FormatType::AudioOnly,
+            quality: pref,
+            container: Some("mp4".to_owned()),
+        };
 
-        let mut last_err: Option<innertube_rs::InnertubeError> = None;
-        for filter in &candidates {
-            match self.inner.get_music_streaming_data(video_id, filter).await {
-                Ok(fmt) => {
-                    if let Some(stream) = Self::stream_from_format(video_id, fmt, "YTMUSIC") {
-                        return Ok(stream);
-                    }
-                }
+        let strategies = stream_client_strategies(self.is_authenticated());
+        let mut seen_urls = HashSet::new();
+        let mut last_innertube_err: Option<innertube_rs::InnertubeError> = None;
+        let mut last_probe_err: Option<String> = None;
+
+        for &strategy in strategies {
+            let (source, fmt_res) = match strategy {
+                StreamStrategy::AutoFallback => (
+                    "fallback",
+                    self.inner.get_streaming_data(video_id, &filter).await,
+                ),
+                StreamStrategy::Explicit(client_name) => (
+                    client_name,
+                    self.fetch_client_format(client_name, video_id, &filter).await,
+                ),
+            };
+
+            let fmt = match fmt_res {
+                Ok(fmt) => fmt,
                 Err(err) => {
-                    warn!(video_id, ?filter.container, %err, "YTMUSIC stream lookup failed, trying fallback");
-                    last_err = Some(err);
+                    warn!(video_id, source, %err, "stream lookup failed, trying next client");
+                    last_innertube_err = Some(err);
+                    continue;
                 }
+            };
+
+            let Some(mut stream) = Self::stream_from_format(video_id, fmt, source) else {
+                continue;
+            };
+            if !seen_urls.insert(stream.url.clone()) {
+                continue;
             }
 
-            match self.inner.get_streaming_data(video_id, filter).await {
-                Ok(fmt) => {
-                    if let Some(stream) = Self::stream_from_format(video_id, fmt, "fallback") {
-                        return Ok(stream);
-                    }
-                }
-                Err(err) => {
-                    last_err = Some(err);
+            match self.probe_stream_readable(&mut stream).await {
+                Ok(()) => return Ok(stream),
+                Err(reason) => {
+                    warn!(
+                        video_id,
+                        source,
+                        %reason,
+                        "resolved candidate stream unusable, trying next client"
+                    );
+                    last_probe_err = Some(format!("{source}: {reason}"));
                 }
             }
         }
 
-        match last_err {
+        if let Some(reason) = last_probe_err {
+            return Err(YtmError::StreamUnreachable(reason));
+        }
+        match last_innertube_err {
             Some(err) => Err(YtmError::Innertube(err)),
             None => Err(YtmError::MissingStreamUrl),
         }
+    }
+
+    async fn fetch_client_format(
+        &self,
+        client_name: &str,
+        video_id: &str,
+        filter: &FormatFilter,
+    ) -> innertube_rs::Result<innertube_rs::StreamingFormat> {
+        let options = GetVideoInfoOptions {
+            client: Some(client_name.to_owned()),
+            ..Default::default()
+        };
+        let info = self.inner.get_basic_info(video_id, Some(&options)).await?;
+        let mut fmt = select_format(&info.player_response, filter)?.clone();
+        fmt.url = Some(resolve_stream_url_full(
+            &fmt,
+            &self.inner.player.decipherer,
+            self.inner.session.po_token.as_deref(),
+            None,
+        )?);
+        fmt.signature_cipher = None;
+        fmt.cipher = None;
+        Ok(fmt)
+    }
+
+    async fn probe_stream_readable(&self, stream: &mut ResolvedAudioStream) -> Result<(), String> {
+        let is_googlevideo = stream.url.contains("googlevideo.com");
+        let probe_url = if is_googlevideo {
+            append_youtube_range(&stream.url, 0, 1023, 0)
+        } else {
+            stream.url.clone()
+        };
+
+        let mut req = stream_get_request(self.http_client(), &probe_url, stream.user_agent);
+        if !is_googlevideo {
+            req = req.header(reqwest::header::RANGE, "bytes=0-1023");
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| format!("probe request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!("HTTP {status}"));
+        }
+
+        if stream.content_length.is_none()
+            && let Some(cr) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|h| h.to_str().ok())
+            && let Some(total) = cr
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            stream.content_length = Some(total);
+        }
+
+        let chunk = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("probe read failed: {e}"))?;
+        if chunk.is_none_or(|b| b.is_empty()) {
+            return Err("empty 0-byte response body".to_owned());
+        }
+        Ok(())
     }
 
     fn stream_from_format(
@@ -380,6 +510,7 @@ impl YtmClient {
         source: &str,
     ) -> Option<ResolvedAudioStream> {
         let url = fmt.url.clone()?;
+        let user_agent = stream_user_agent(&url);
         debug!(
             video_id,
             source,
@@ -390,6 +521,7 @@ impl YtmClient {
         Some(ResolvedAudioStream {
             video_id: video_id.to_owned(),
             url,
+            user_agent,
             content_length: fmt
                 .content_length
                 .as_deref()
@@ -398,6 +530,34 @@ impl YtmClient {
             mime_type: fmt.mime_type,
             bitrate: fmt.bitrate,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamStrategy {
+    AutoFallback,
+    Explicit(&'static str),
+}
+
+fn stream_client_strategies(authenticated: bool) -> &'static [StreamStrategy] {
+    if authenticated {
+        &[
+            StreamStrategy::Explicit("YTMUSIC"),
+            StreamStrategy::AutoFallback,
+            StreamStrategy::Explicit("IOS"),
+            StreamStrategy::Explicit("ANDROID_VR"),
+            StreamStrategy::Explicit("ANDROID"),
+            StreamStrategy::Explicit("VISIONOS"),
+        ]
+    } else {
+        &[
+            StreamStrategy::AutoFallback,
+            StreamStrategy::Explicit("ANDROID_VR"),
+            StreamStrategy::Explicit("IOS"),
+            StreamStrategy::Explicit("ANDROID"),
+            StreamStrategy::Explicit("VISIONOS"),
+            StreamStrategy::Explicit("YTMUSIC"),
+        ]
     }
 }
 
@@ -472,6 +632,7 @@ mod tests {
         let stream = ResolvedAudioStream {
             video_id: "vid".to_owned(),
             url: "https://example.com/audio.m4a".to_owned(),
+            user_agent: innertube_rs::constants::DEFAULT_USER_AGENT,
             mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_owned(),
             bitrate: 128_000,
             content_length: Some(3_000_000),
@@ -479,6 +640,38 @@ mod tests {
         };
         assert_eq!(stream.video_id, "vid");
         assert_eq!(stream.bitrate, 128_000);
+    }
+
+    #[test]
+    fn stream_helpers_match_client_ua_and_append_range() {
+        assert_eq!(
+            stream_user_agent("https://rr1.googlevideo.com/videoplayback?c=ANDROID_VR&itag=140"),
+            innertube_rs::constants::clients::ANDROID_VR_USER_AGENT
+        );
+        assert_eq!(
+            stream_user_agent("https://rr1.googlevideo.com/videoplayback?c=IOS&itag=140"),
+            innertube_rs::constants::clients::IOS_USER_AGENT
+        );
+        assert_eq!(
+            stream_user_agent("https://rr1.googlevideo.com/videoplayback?c=VISIONOS&itag=140"),
+            innertube_rs::constants::clients::VISIONOS_USER_AGENT
+        );
+        assert_eq!(
+            append_youtube_range("https://example.com/vp?itag=140", 0, 1023, 0),
+            "https://example.com/vp?itag=140&range=0-1023&rn=0"
+        );
+        assert_eq!(
+            append_youtube_range("https://example.com/vp", 512, 1023, 1),
+            "https://example.com/vp?range=512-1023&rn=1"
+        );
+        assert_eq!(
+            stream_client_strategies(false)[0],
+            StreamStrategy::AutoFallback
+        );
+        assert_eq!(
+            stream_client_strategies(true)[0],
+            StreamStrategy::Explicit("YTMUSIC")
+        );
     }
 
     #[test]

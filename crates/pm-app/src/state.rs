@@ -156,6 +156,8 @@ pub enum BackendMsg {
     StreamReady {
         video_id: String,
         url: String,
+        user_agent: &'static str,
+        mime_type: String,
         content_length: Option<u64>,
         duration: Option<std::time::Duration>,
     },

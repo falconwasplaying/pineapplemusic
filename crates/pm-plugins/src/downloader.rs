@@ -18,6 +18,8 @@ pub enum DownloadError {
     Http(#[from] reqwest::Error),
     #[error("unexpected HTTP status {0}")]
     HttpStatus(reqwest::StatusCode),
+    #[error("downloaded audio stream was empty (0 bytes)")]
+    EmptyStream,
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -130,17 +132,76 @@ pub async fn download_track(
     let final_path = track_download_path(downloads_dir, track, ext);
     let part_path = final_path.with_extension(format!("{ext}.part"));
 
-    let response = ytm.http_client().get(&stream.url).send().await?;
-    if !response.status().is_success() {
-        return Err(DownloadError::HttpStatus(response.status()));
+    let mut file = tokio::fs::File::create(&part_path).await?;
+    let mut downloaded: u64 = 0;
+
+    if stream.url.contains("googlevideo.com") {
+        const CHUNK_SIZE: u64 = 1024 * 1024;
+        let mut total = stream.content_length.unwrap_or(0);
+        let mut chunk_index: u32 = 0;
+
+        loop {
+            let end = if total > 0 {
+                (downloaded + CHUNK_SIZE - 1).min(total - 1)
+            } else {
+                downloaded + CHUNK_SIZE - 1
+            };
+            let chunk_url = pm_ytm::append_youtube_range(&stream.url, downloaded, end, chunk_index);
+            let response = pm_ytm::stream_get_request(ytm.http_client(), &chunk_url, stream.user_agent)
+                .send()
+                .await?;
+            let status = response.status();
+            if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(DownloadError::HttpStatus(status));
+            }
+            if total == 0
+                && let Some(len) = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|cr| cr.rsplit('/').next())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                total = len;
+            }
+
+            let mut chunk_bytes: u64 = 0;
+            let mut byte_stream = response.bytes_stream();
+            while let Some(chunk) = byte_stream.next().await {
+                let bytes = chunk?;
+                file.write_all(&bytes).await?;
+                chunk_bytes += bytes.len() as u64;
+                downloaded += bytes.len() as u64;
+            }
+            chunk_index = chunk_index.wrapping_add(1);
+            if chunk_bytes == 0
+                || (total > 0 && downloaded >= total)
+                || (total == 0 && chunk_bytes < CHUNK_SIZE)
+            {
+                break;
+            }
+        }
+    } else {
+        let response = pm_ytm::stream_get_request(ytm.http_client(), &stream.url, stream.user_agent)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(DownloadError::HttpStatus(response.status()));
+        }
+        let mut byte_stream = response.bytes_stream();
+        while let Some(chunk) = byte_stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+            downloaded += bytes.len() as u64;
+        }
     }
 
-    let mut file = tokio::fs::File::create(&part_path).await?;
-    let mut byte_stream = response.bytes_stream();
-    while let Some(chunk) = byte_stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes).await?;
+    if downloaded == 0 {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(DownloadError::EmptyStream);
     }
+
     file.flush().await?;
     drop(file);
 

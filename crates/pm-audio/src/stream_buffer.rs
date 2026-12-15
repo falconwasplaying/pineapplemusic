@@ -25,6 +25,80 @@ impl StreamHandle {
         self.cancelled.store(true, Ordering::SeqCst);
         self.notify.notify_all();
     }
+
+    /// Blocks until at least 1 payload byte arrives, the stream is cancelled, or an HTTP/IO error occurs.
+    ///
+    /// Catching HTTP errors and 0-byte bodies before invoking `rodio::Decoder` prevents Symphonia's
+    /// probe loop from masking real network/403 errors as `"The format of the data has not been recognized."`.
+    pub fn wait_for_initial_data(&self) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap();
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err("stream cancelled".to_owned());
+            }
+            if let Some(ref err) = guard.error {
+                return Err(err.clone());
+            }
+            if !guard.data.is_empty() {
+                return Ok(());
+            }
+            if guard.finished {
+                return Err("HTTP audio stream returned 0 bytes".to_owned());
+            }
+            guard = self.notify.wait(guard).unwrap();
+        }
+    }
+}
+
+fn build_stream_request(
+    client: &reqwest::Client,
+    url: &str,
+    user_agent: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = client
+        .get(url)
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
+        .header(reqwest::header::ACCEPT, "*/*");
+    if let Some(ua) = user_agent {
+        req = req.header(reqwest::header::USER_AGENT, ua);
+    }
+    req
+}
+
+fn append_range_params(url: &str, start: u64, end: u64, rn: u32) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}range={start}-{end}&rn={rn}")
+}
+
+fn parse_total_from_content_range(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|cr| cr.rsplit('/').next())
+        .and_then(|total| total.trim().parse::<u64>().ok())
+}
+
+async fn pump_response_chunks(
+    resp: reqwest::Response,
+    writer: &Arc<StreamHandle>,
+) -> Result<u64, String> {
+    let mut written: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if writer.cancelled.load(Ordering::SeqCst) {
+            return Ok(written);
+        }
+        let bytes = chunk.map_err(|e| format!("stream chunk error: {e}"))?;
+        if bytes.is_empty() {
+            continue;
+        }
+        written += bytes.len() as u64;
+        let mut guard = writer.inner.lock().unwrap();
+        guard.data.extend_from_slice(&bytes);
+        writer.notify.notify_all();
+    }
+    Ok(written)
 }
 
 /// Blocking `Read + Seek` view into a progressively downloading HTTP audio stream.
@@ -55,6 +129,7 @@ impl ProgressiveAudioReader {
         runtime: &tokio::runtime::Handle,
         client: reqwest::Client,
         url: String,
+        user_agent: Option<String>,
         content_length: Option<u64>,
     ) -> (Self, Arc<StreamHandle>) {
         let initial_cap = content_length.unwrap_or(0).min(16 * 1024 * 1024) as usize;
@@ -71,32 +146,85 @@ impl ProgressiveAudioReader {
 
         let writer = shared.clone();
         runtime.spawn(async move {
-            let result = async {
-                let response = client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("stream request failed: {e}"))?;
-                if !response.status().is_success() {
-                    return Err(format!("stream HTTP status {}", response.status()));
-                }
-
-                if let Some(len) = response.content_length() {
-                    let mut guard = writer.inner.lock().unwrap();
-                    if guard.expected_len.is_none() {
-                        guard.expected_len = Some(len);
+            const CHUNK_SIZE: u64 = 512 * 1024;
+            let result: Result<(), String> = async {
+                let is_googlevideo = url.contains("googlevideo.com");
+                if !is_googlevideo {
+                    let resp = build_stream_request(&client, &url, user_agent.as_deref())
+                        .send()
+                        .await
+                        .map_err(|e| format!("stream request failed: {e}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("stream HTTP status {}", resp.status()));
                     }
+                    if let Some(len) = resp.content_length() {
+                        let mut guard = writer.inner.lock().unwrap();
+                        if guard.expected_len.is_none() {
+                            guard.expected_len = Some(len);
+                        }
+                    }
+                    pump_response_chunks(resp, &writer).await?;
+                    return Ok(());
                 }
 
-                let mut stream = response.bytes_stream();
-                while let Some(chunk) = stream.next().await {
+                let mut total = content_length.unwrap_or(0);
+                let mut downloaded: u64 = 0;
+                let mut chunk_index: u32 = 0;
+
+                loop {
                     if writer.cancelled.load(Ordering::SeqCst) {
-                        return Ok(());
+                        break;
                     }
-                    let bytes = chunk.map_err(|e| format!("stream chunk error: {e}"))?;
-                    let mut guard = writer.inner.lock().unwrap();
-                    guard.data.extend_from_slice(&bytes);
-                    writer.notify.notify_all();
+                    let end = if total > 0 {
+                        (downloaded + CHUNK_SIZE - 1).min(total - 1)
+                    } else {
+                        downloaded + CHUNK_SIZE - 1
+                    };
+                    let chunk_url = append_range_params(&url, downloaded, end, chunk_index);
+                    let mut resp = build_stream_request(&client, &chunk_url, user_agent.as_deref())
+                        .send()
+                        .await
+                        .map_err(|e| format!("stream request failed: {e}"))?;
+
+                    let mut is_full_fallback = false;
+                    if !resp.status().is_success()
+                        && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                    {
+                        if chunk_index == 0 {
+                            let plain = build_stream_request(&client, &url, user_agent.as_deref())
+                                .send()
+                                .await
+                                .map_err(|e| format!("stream request failed: {e}"))?;
+                            if !plain.status().is_success() {
+                                return Err(format!("stream HTTP status {}", plain.status()));
+                            }
+                            resp = plain;
+                            is_full_fallback = true;
+                        } else {
+                            return Err(format!("stream HTTP status {}", resp.status()));
+                        }
+                    }
+
+                    if total == 0 {
+                        let discovered_total = parse_total_from_content_range(&resp)
+                            .or_else(|| is_full_fallback.then(|| resp.content_length()).flatten());
+                        if let Some(len) = discovered_total {
+                            total = len;
+                            writer.inner.lock().unwrap().expected_len = Some(len);
+                        }
+                    }
+
+                    let chunk_bytes = pump_response_chunks(resp, &writer).await?;
+                    downloaded += chunk_bytes;
+                    chunk_index = chunk_index.wrapping_add(1);
+
+                    if is_full_fallback
+                        || chunk_bytes == 0
+                        || (total > 0 && downloaded >= total)
+                        || (total == 0 && chunk_bytes < CHUNK_SIZE)
+                    {
+                        break;
+                    }
                 }
                 Ok(())
             }
@@ -105,7 +233,11 @@ impl ProgressiveAudioReader {
             let mut guard = writer.inner.lock().unwrap();
             match result {
                 Ok(()) => {
-                    guard.expected_len = Some(guard.data.len() as u64);
+                    if guard.data.is_empty() && !writer.cancelled.load(Ordering::SeqCst) {
+                        guard.error = Some("HTTP audio stream returned 0 bytes".to_owned());
+                    } else {
+                        guard.expected_len = Some(guard.data.len() as u64);
+                    }
                     guard.finished = true;
                 }
                 Err(msg) => {
@@ -236,5 +368,41 @@ mod tests {
         shared.cancel();
         let err = waiter.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn wait_for_initial_data_surfaces_http_and_empty_body_errors() {
+        let (_r, ok_handle) = ProgressiveAudioReader::from_bytes(b"ftyp".to_vec());
+        assert!(ok_handle.wait_for_initial_data().is_ok());
+
+        let empty_handle = Arc::new(StreamHandle {
+            inner: Mutex::new(BufferInner {
+                data: Vec::new(),
+                expected_len: Some(0),
+                finished: true,
+                error: None,
+            }),
+            notify: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+        });
+        assert_eq!(
+            empty_handle.wait_for_initial_data().unwrap_err(),
+            "HTTP audio stream returned 0 bytes"
+        );
+
+        let err_handle = Arc::new(StreamHandle {
+            inner: Mutex::new(BufferInner {
+                data: Vec::new(),
+                expected_len: None,
+                finished: true,
+                error: Some("stream HTTP status 403 Forbidden".to_owned()),
+            }),
+            notify: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+        });
+        assert_eq!(
+            err_handle.wait_for_initial_data().unwrap_err(),
+            "stream HTTP status 403 Forbidden"
+        );
     }
 }

@@ -48,6 +48,8 @@ enum WorkerCommand {
         runtime: tokio::runtime::Handle,
         client: reqwest::Client,
         url: String,
+        user_agent: Option<String>,
+        mime_type: Option<String>,
         content_length: Option<u64>,
         duration_hint: Option<Duration>,
     },
@@ -124,11 +126,14 @@ impl AudioEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn play_http(
         &self,
         runtime: tokio::runtime::Handle,
         client: reqwest::Client,
         url: String,
+        user_agent: Option<String>,
+        mime_type: Option<String>,
         content_length: Option<u64>,
         duration_hint: Option<Duration>,
     ) -> Result<(), AudioError> {
@@ -137,6 +142,8 @@ impl AudioEngine {
                 runtime,
                 client,
                 url,
+                user_agent,
+                mime_type,
                 content_length,
                 duration_hint,
             })
@@ -260,6 +267,23 @@ fn reset_active_track(
     shared.generation.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+fn container_hint_from_mime(mime: Option<&str>) -> Option<&'static str> {
+    let mime = mime?.to_ascii_lowercase();
+    if mime.contains("mp4") || mime.contains("m4a") {
+        Some("mp4")
+    } else if mime.contains("mpeg") || mime.contains("mp3") {
+        Some("mp3")
+    } else if mime.contains("flac") {
+        Some("flac")
+    } else if mime.contains("ogg") || mime.contains("vorbis") {
+        Some("ogg")
+    } else if mime.contains("wav") {
+        Some("wav")
+    } else {
+        None
+    }
+}
+
 fn ensure_sink(sink_slot: &mut Option<MixerDeviceSink>) -> Result<&MixerDeviceSink, AudioError> {
     if sink_slot.is_none() {
         let mut sink = DeviceSinkBuilder::open_default_sink()
@@ -292,6 +316,8 @@ fn worker_loop(
                     runtime,
                     client,
                     url,
+                    user_agent,
+                    mime_type,
                     content_length,
                     duration_hint,
                 } => {
@@ -304,25 +330,48 @@ fn worker_loop(
                     set_status(&shared, PlaybackStatus::Loading);
                     let _ = event_tx.send(AudioEvent::Loading);
 
-                    let (reader, handle) =
-                        ProgressiveAudioReader::spawn_http(&runtime, client, url, content_length);
-                    active_stream = Some(handle);
+                    let (reader, handle) = ProgressiveAudioReader::spawn_http(
+                        &runtime,
+                        client,
+                        url,
+                        user_agent,
+                        content_length,
+                    );
+                    active_stream = Some(handle.clone());
 
                     let decode_tx = tx.clone();
-                    runtime.spawn_blocking(move || match Decoder::new(reader) {
-                        Ok(decoded) => {
-                            let duration = decoded.total_duration().or(duration_hint);
-                            let _ = decode_tx.send(WorkerCommand::AttachDecoded {
-                                generation,
-                                source: Box::new(decoded),
-                                duration,
-                            });
-                        }
-                        Err(err) => {
+                    let hint = container_hint_from_mime(mime_type.as_deref());
+                    runtime.spawn_blocking(move || {
+                        if let Err(message) = handle.wait_for_initial_data() {
                             let _ = decode_tx.send(WorkerCommand::DecodeFailed {
                                 generation,
-                                message: err.to_string(),
+                                message,
                             });
+                            return;
+                        }
+
+                        let mut builder = Decoder::builder().with_data(reader);
+                        if let Some(ext) = hint {
+                            builder = builder.with_hint(ext);
+                        }
+                        if let Some(len) = content_length.filter(|&len| len > 0) {
+                            builder = builder.with_byte_len(len).with_seekable(true);
+                        }
+                        match builder.build() {
+                            Ok(decoded) => {
+                                let duration = decoded.total_duration().or(duration_hint);
+                                let _ = decode_tx.send(WorkerCommand::AttachDecoded {
+                                    generation,
+                                    source: Box::new(decoded),
+                                    duration,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = decode_tx.send(WorkerCommand::DecodeFailed {
+                                    generation,
+                                    message: err.to_string(),
+                                });
+                            }
                         }
                     });
                 }

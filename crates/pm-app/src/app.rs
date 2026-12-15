@@ -590,6 +590,8 @@ impl PineappleApp {
             BackendMsg::StreamReady {
                 video_id,
                 url,
+                user_agent,
+                mime_type,
                 content_length,
                 duration,
             } => {
@@ -605,6 +607,8 @@ impl PineappleApp {
                         self.runtime.handle().clone(),
                         client.http_client().clone(),
                         url,
+                        Some(user_agent.to_owned()),
+                        Some(mime_type),
                         content_length,
                         duration,
                     ) {
@@ -1000,6 +1004,8 @@ impl PineappleApp {
                     let _ = tx.send(BackendMsg::StreamReady {
                         video_id,
                         url: stream.url,
+                        user_agent: stream.user_agent,
+                        mime_type: stream.mime_type,
                         content_length: stream.content_length,
                         duration: stream.duration.or(duration_hint),
                     });
