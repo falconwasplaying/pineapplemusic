@@ -1864,6 +1864,44 @@ fn render_search_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
         );
     }
 
+    if !res.videos.is_empty() {
+        let play_videos = res.videos.clone();
+        let play_all = pill_btn(
+            "search_vid_play_all",
+            None,
+            Some("Play all".into()),
+            false,
+            false,
+            p,
+            move |this, _, cx| this.play_track_list(play_videos.clone(), 0, cx),
+            cx,
+        )
+        .into_any_element();
+
+        let mut list = div().flex().flex_col().gap_1();
+        for (i, track) in res.videos.iter().enumerate() {
+            list = list.child(render_compact_track_row(
+                "search_vid",
+                i,
+                track,
+                current_id.as_deref() == Some(track.video_id.as_str()),
+                app.downloading_ids.contains(&track.video_id),
+                true,
+                p,
+                cx,
+            ));
+        }
+
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(shelf_header(None, "Videos", Some(play_all), p))
+                .child(list),
+        );
+    }
+
     if !res.albums.is_empty() {
         let cards: Vec<AnyElement> = res
             .albums

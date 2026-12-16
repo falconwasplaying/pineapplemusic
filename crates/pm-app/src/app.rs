@@ -458,7 +458,9 @@ impl PineappleApp {
                             cx.notify();
                         }
 
-                        if live_status == PlaybackStatus::Playing && !app.mini_mode {
+                        if matches!(live_status, PlaybackStatus::Playing | PlaybackStatus::Loading)
+                            && !app.mini_mode
+                        {
                             Duration::from_millis(16)
                         } else {
                             Duration::from_millis(60)
@@ -595,6 +597,7 @@ impl PineappleApp {
                 content_length,
                 duration,
                 initial_bytes,
+                live_response,
             } => {
                 let is_current = self
                     .queue
@@ -613,6 +616,7 @@ impl PineappleApp {
                         content_length,
                         duration,
                         initial_bytes,
+                        live_response.and_then(|b| b.take()),
                     ) {
                         self.status_banner = Some(format!("Audio error: {err}"));
                     }
@@ -976,6 +980,19 @@ impl PineappleApp {
 
         self.dispatch_plugin_event(PluginEvent::TrackChanged(track.clone()));
 
+        // Reject non-playable browse IDs (channels, albums, playlists) upfront before querying InnerTube.
+        if !pm_ytm::convert::is_playable_video_id(&track.video_id) {
+            self.audio.stop();
+            self.snapshot.status = PlaybackStatus::Stopped;
+            self.status_banner = Some(format!(
+                "\"{}\" is not a playable track (ID: {})",
+                track.title, track.video_id
+            ));
+            self.sync_live_views(cx);
+            cx.notify();
+            return;
+        }
+
         // Play directly from offline downloads folder when cached locally.
         if let Some(local_path) =
             find_downloaded_track(&self.config.resolved_downloads_dir(), &track.video_id)
@@ -1011,6 +1028,7 @@ impl PineappleApp {
                         content_length: stream.content_length,
                         duration: stream.duration.or(duration_hint),
                         initial_bytes: stream.initial_bytes,
+                        live_response: stream.live_response,
                     });
                 }
                 Err(err) => {

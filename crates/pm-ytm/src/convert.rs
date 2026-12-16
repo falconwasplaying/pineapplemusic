@@ -116,17 +116,46 @@ pub fn playlist_from_ytm(item: MusicPlaylistItem) -> PlaylistSummary {
     }
 }
 
-pub fn search_results_from_ytm(query: &str, raw: MusicSearchResults) -> SearchResults {
-    let mut songs: Vec<Track> = raw.songs.into_iter().map(track_from_ytm).collect();
-    if songs.is_empty() && !raw.videos.is_empty() {
-        songs = raw.videos.into_iter().map(track_from_ytm).collect();
-    } else {
-        songs.extend(raw.videos.into_iter().map(track_from_ytm));
+/// Returns true if `id` looks like a YouTube watch video ID rather than a channel/album/playlist browse ID.
+pub fn is_playable_video_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() >= 24 || trimmed.chars().any(char::is_whitespace) {
+        return false;
     }
+    const NON_VIDEO_PREFIXES: &[&str] = &[
+        "UC",
+        "MPRE",
+        "VL",
+        "PL",
+        "OLAK",
+        "FE",
+        "SP",
+        "MPLA",
+        "ytchannel:",
+    ];
+    !NON_VIDEO_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+pub fn search_results_from_ytm(query: &str, raw: MusicSearchResults) -> SearchResults {
+    let songs: Vec<Track> = raw
+        .songs
+        .into_iter()
+        .map(track_from_ytm)
+        .filter(|t| is_playable_video_id(&t.video_id))
+        .collect();
+    let videos: Vec<Track> = raw
+        .videos
+        .into_iter()
+        .map(track_from_ytm)
+        .filter(|t| is_playable_video_id(&t.video_id))
+        .collect();
 
     SearchResults {
         query: query.to_owned(),
         songs,
+        videos,
         albums: raw.albums.into_iter().map(album_from_ytm).collect(),
         artists: raw.artists.into_iter().map(artist_from_ytm).collect(),
         playlists: raw.playlists.into_iter().map(playlist_from_ytm).collect(),
@@ -222,5 +251,41 @@ mod tests {
             is_synced: false,
         };
         assert!(lyrics_from_ytm(empty).is_none());
+    }
+
+    #[test]
+    fn filters_non_video_browse_ids_from_search_tracks() {
+        assert!(is_playable_video_id("xm4xk-GE6rY"));
+        assert!(is_playable_video_id("abc123"));
+        assert!(!is_playable_video_id(""));
+        assert!(!is_playable_video_id("UCj5c28ez9-QD0ard5b0dgtQ"));
+        assert!(!is_playable_video_id("MPREb_12345"));
+        assert!(!is_playable_video_id("VLPL_12345"));
+
+        let raw = MusicSearchResults {
+            songs: vec![
+                MusicTrackItem {
+                    video_id: "UCj5c28ez9-QD0ard5b0dgtQ".to_owned(),
+                    title: "femtanyl".to_owned(),
+                    ..Default::default()
+                },
+                MusicTrackItem {
+                    video_id: "xm4xk-GE6rY".to_owned(),
+                    title: "KATAMARI".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            videos: vec![MusicTrackItem {
+                video_id: "zF_7jF696jo".to_owned(),
+                title: "GIRL HELL 1999".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let converted = search_results_from_ytm("femtanyl", raw);
+        assert_eq!(converted.songs.len(), 1);
+        assert_eq!(converted.songs[0].video_id, "xm4xk-GE6rY");
+        assert_eq!(converted.videos.len(), 1);
+        assert_eq!(converted.videos[0].video_id, "zF_7jF696jo");
     }
 }

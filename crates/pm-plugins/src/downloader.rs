@@ -135,66 +135,106 @@ pub async fn download_track(
     let mut file = tokio::fs::File::create(&part_path).await?;
     let mut downloaded: u64 = 0;
 
+    let live_resp = stream.live_response.as_ref().and_then(|b| b.take());
+    if !stream.initial_bytes.is_empty() {
+        file.write_all(&stream.initial_bytes).await?;
+        downloaded = stream.initial_bytes.len() as u64;
+    }
+
     if stream.url.contains("googlevideo.com") {
         const CHUNK_SIZE: u64 = 1024 * 1024;
         let mut total = stream.content_length.unwrap_or(0);
-        if !stream.initial_bytes.is_empty() {
-            file.write_all(&stream.initial_bytes).await?;
-            downloaded = stream.initial_bytes.len() as u64;
-        }
-        let mut chunk_index: u32 = if downloaded > 65_536 {
+        let had_live_resp = live_resp.is_some();
+        let mut chunk_index: u32 = if had_live_resp {
+            1
+        } else if downloaded > 16_384 {
             2
         } else {
             u32::from(downloaded > 0)
         };
 
-        while total == 0 || downloaded < total {
-            let end = if total > 0 {
-                (downloaded + CHUNK_SIZE - 1).min(total - 1)
-            } else {
-                downloaded + CHUNK_SIZE - 1
-            };
-            let chunk_url = pm_ytm::append_youtube_range(&stream.url, downloaded, end, chunk_index);
-            let response = pm_ytm::stream_get_request(ytm.http_client(), &chunk_url, stream.user_agent)
-                .send()
-                .await?;
-            let status = response.status();
-            if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(DownloadError::HttpStatus(status));
-            }
-            if total == 0
-                && let Some(len) = response
-                    .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|cr| cr.rsplit('/').next())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-            {
-                total = len;
-            }
-
-            let mut chunk_bytes: u64 = 0;
+        if let Some(response) = live_resp {
             let mut byte_stream = response.bytes_stream();
             while let Some(chunk) = byte_stream.next().await {
                 let bytes = chunk?;
                 file.write_all(&bytes).await?;
-                chunk_bytes += bytes.len() as u64;
                 downloaded += bytes.len() as u64;
             }
-            chunk_index = chunk_index.wrapping_add(1);
-            if chunk_bytes == 0
-                || (total > 0 && downloaded >= total)
-                || (total == 0 && chunk_bytes < CHUNK_SIZE)
-            {
-                break;
+        }
+
+        let need_more = if total > 0 {
+            downloaded < total
+        } else {
+            !had_live_resp || downloaded >= CHUNK_SIZE
+        };
+        if need_more {
+            while total == 0 || downloaded < total {
+                let end = if total > 0 {
+                    (downloaded + CHUNK_SIZE - 1).min(total - 1)
+                } else {
+                    downloaded + CHUNK_SIZE - 1
+                };
+                let chunk_url =
+                    pm_ytm::append_youtube_range(&stream.url, downloaded, end, chunk_index);
+                let response =
+                    pm_ytm::stream_get_request(ytm.http_client(), &chunk_url, stream.user_agent)
+                        .send()
+                        .await?;
+                let status = response.status();
+                if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && downloaded > 0 {
+                    break;
+                }
+                if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(DownloadError::HttpStatus(status));
+                }
+                if total == 0
+                    && let Some(len) = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|cr| cr.rsplit('/').next())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    total = len;
+                }
+
+                let mut chunk_bytes: u64 = 0;
+                let mut byte_stream = response.bytes_stream();
+                while let Some(chunk) = byte_stream.next().await {
+                    let bytes = chunk?;
+                    file.write_all(&bytes).await?;
+                    chunk_bytes += bytes.len() as u64;
+                    downloaded += bytes.len() as u64;
+                }
+                chunk_index = chunk_index.wrapping_add(1);
+                if chunk_bytes == 0
+                    || (total > 0 && downloaded >= total)
+                    || (total == 0 && chunk_bytes < CHUNK_SIZE)
+                {
+                    break;
+                }
             }
         }
-    } else {
+    } else if let Some(response) = live_resp {
+        let mut byte_stream = response.bytes_stream();
+        while let Some(chunk) = byte_stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+            downloaded += bytes.len() as u64;
+        }
+    } else if stream.content_length.is_none_or(|len| downloaded < len) {
         let response = pm_ytm::stream_get_request(ytm.http_client(), &stream.url, stream.user_agent)
             .send()
             .await?;
         if !response.status().is_success() {
             return Err(DownloadError::HttpStatus(response.status()));
+        }
+        if downloaded > 0 {
+            // Non-YouTube plain fallback overwrites any probe prefix from offset 0 cleanly.
+            use tokio::io::AsyncSeekExt;
+            file.set_len(0).await?;
+            file.seek(std::io::SeekFrom::Start(0)).await?;
+            downloaded = 0;
         }
         let mut byte_stream = response.bytes_stream();
         while let Some(chunk) = byte_stream.next().await {

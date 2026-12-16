@@ -41,6 +41,27 @@ pub enum YtmError {
     StreamUnreachable(String),
 }
 
+/// Shared single-use holder for an already-open streaming HTTP response handed off
+/// from `probe_stream_readable` into `pm-audio` or offline downloaders.
+#[derive(Clone, Default)]
+pub struct PendingStreamBody(Arc<std::sync::Mutex<Option<reqwest::Response>>>);
+
+impl std::fmt::Debug for PendingStreamBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingStreamBody(..)")
+    }
+}
+
+impl PendingStreamBody {
+    pub fn new(response: reqwest::Response) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(response))))
+    }
+
+    pub fn take(&self) -> Option<reqwest::Response> {
+        self.0.lock().unwrap().take()
+    }
+}
+
 /// Resolved direct audio stream URL and format metadata for playback or download.
 #[derive(Debug, Clone)]
 pub struct ResolvedAudioStream {
@@ -54,6 +75,8 @@ pub struct ResolvedAudioStream {
     /// Verified leading bytes fetched during stream reachability probing (`0..N`) so playback
     /// and downloads can start immediately without re-requesting the first chunk.
     pub initial_bytes: Vec<u8>,
+    /// Remaining open HTTP response for Chunk 0 when using single-request live handoff.
+    pub live_response: Option<PendingStreamBody>,
 }
 
 /// Maps a resolved YouTube CDN URL's `c=<CLIENT>` parameter to the matching `User-Agent`.
@@ -219,23 +242,71 @@ impl YtmClient {
         })
     }
 
-    /// Searches YouTube Music across songs, albums, artists, and playlists.
+    /// Searches YouTube Music across songs, videos, albums, artists, and playlists concurrently.
     pub async fn search(&self, query: &str) -> Result<SearchResults, YtmError> {
-        let raw = self.inner.music().search(query, None).await?;
-        let mut results = search_results_from_ytm(query, raw);
+        let music = self.inner.music();
+        let (songs_res, videos_res, albums_res, artists_res, playlists_res) = tokio::join!(
+            music.search(query, Some(MusicSearchFilter::Songs)),
+            music.search(query, Some(MusicSearchFilter::Videos)),
+            music.search(query, Some(MusicSearchFilter::Albums)),
+            music.search(query, Some(MusicSearchFilter::Artists)),
+            music.search(query, Some(MusicSearchFilter::Playlists)),
+        );
 
-        // Unfiltered YTM search occasionally returns sparse song lists; query Songs directly when empty.
-        if results.songs.is_empty() {
-            if let Ok(songs_only) = self
-                .inner
-                .music()
-                .search(query, Some(MusicSearchFilter::Songs))
-                .await
-            {
-                results.songs = songs_only.songs.into_iter().map(track_from_ytm).collect();
+        if songs_res.is_err()
+            && videos_res.is_err()
+            && albums_res.is_err()
+            && artists_res.is_err()
+            && playlists_res.is_err()
+        {
+            if let Err(err) = songs_res {
+                return Err(YtmError::Innertube(err));
             }
         }
-        Ok(results)
+
+        let songs: Vec<Track> = songs_res
+            .ok()
+            .into_iter()
+            .flat_map(|r| r.songs)
+            .map(track_from_ytm)
+            .filter(|t| convert::is_playable_video_id(&t.video_id))
+            .collect();
+        let song_ids: HashSet<&str> = songs.iter().map(|s| s.video_id.as_str()).collect();
+        let videos: Vec<Track> = videos_res
+            .ok()
+            .into_iter()
+            .flat_map(|r| r.videos)
+            .map(track_from_ytm)
+            .filter(|t| convert::is_playable_video_id(&t.video_id))
+            .filter(|t| !song_ids.contains(t.video_id.as_str()))
+            .collect();
+        let albums = albums_res
+            .ok()
+            .into_iter()
+            .flat_map(|r| r.albums)
+            .map(album_from_ytm)
+            .collect();
+        let artists = artists_res
+            .ok()
+            .into_iter()
+            .flat_map(|r| r.artists)
+            .map(artist_from_ytm)
+            .collect();
+        let playlists = playlists_res
+            .ok()
+            .into_iter()
+            .flat_map(|r| r.playlists)
+            .map(playlist_from_ytm)
+            .collect();
+
+        Ok(SearchResults {
+            query: query.to_owned(),
+            songs,
+            videos,
+            albums,
+            artists,
+            playlists,
+        })
     }
 
     /// Searches a specific YouTube Music category.
@@ -363,15 +434,20 @@ impl YtmClient {
 
     /// Resolves and verifies a playable MP4/AAC audio stream URL for `video_id`.
     ///
-    /// Probes each candidate stream URL across unblocked InnerTube clients (`VISIONOS`, `IOS`,
-    /// `AutoFallback`, `ANDROID_VR`, `ANDROID`, `YTMUSIC`) using a matching `User-Agent` and a
-    /// 64 KB + 1 KB continuation range check so clients that reject follow-up chunks fail fast
-    /// during resolution rather than stalling or dropping playback mid-track.
+    /// Opens the leading Chunk 0 (`0..1 MB`) directly on unblocked clients (`VISIONOS`, `IOS`) and
+    /// hands off the live HTTP response after reading the first `16 KB` so audio playback begins
+    /// in a single CDN round-trip without re-requesting bytes.
     pub async fn resolve_audio_stream(
         &self,
         video_id: &str,
         quality: AudioQuality,
     ) -> Result<ResolvedAudioStream, YtmError> {
+        if !convert::is_playable_video_id(video_id) {
+            return Err(YtmError::StreamUnreachable(format!(
+                "\"{video_id}\" is not a playable video ID"
+            )));
+        }
+
         let pref = match quality {
             AudioQuality::High | AudioQuality::Medium => QualityPreference::Highest,
             AudioQuality::Low => QualityPreference::Lowest,
@@ -388,13 +464,10 @@ impl YtmClient {
         let mut seen_urls = HashSet::new();
         let mut last_innertube_err: Option<innertube_rs::InnertubeError> = None;
         let mut last_probe_err: Option<String> = None;
+        let mut unavailable_count: u8 = 0;
 
         for &strategy in strategies {
             let (source, fmt_res) = match strategy {
-                StreamStrategy::AutoFallback => (
-                    "fallback",
-                    self.inner.get_streaming_data(video_id, &filter).await,
-                ),
                 StreamStrategy::Explicit(client_name) => (
                     client_name,
                     self.fetch_client_format(client_name, video_id, &filter).await,
@@ -405,7 +478,18 @@ impl YtmClient {
                 Ok(fmt) => fmt,
                 Err(err) => {
                     warn!(video_id, source, %err, "stream lookup failed, trying next client");
+                    let is_unavailable = matches!(
+                        &err,
+                        innertube_rs::InnertubeError::Restricted(msg)
+                            if msg.contains("This video is unavailable")
+                    );
                     last_innertube_err = Some(err);
+                    if is_unavailable {
+                        unavailable_count = unavailable_count.saturating_add(1);
+                        if unavailable_count >= 2 {
+                            break;
+                        }
+                    }
                     continue;
                 }
             };
@@ -417,7 +501,7 @@ impl YtmClient {
                 continue;
             }
 
-            match self.probe_stream_readable(&mut stream).await {
+            match self.probe_stream_readable(source, &mut stream).await {
                 Ok(()) => {
                     info!(
                         video_id,
@@ -485,15 +569,14 @@ impl YtmClient {
             stream.url.clone()
         };
 
-        let mut req = stream_get_request(self.http_client(), &probe_url, stream.user_agent)
-            .timeout(Duration::from_secs(4));
+        let mut req = stream_get_request(self.http_client(), &probe_url, stream.user_agent);
         if !is_googlevideo {
             req = req.header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
         }
 
-        let resp = req
-            .send()
+        let resp = tokio::time::timeout(Duration::from_secs(4), req.send())
             .await
+            .map_err(|_| format!("probe request timed out (rn={rn})"))?
             .map_err(|e| format!("probe request failed (rn={rn}): {e}"))?;
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
@@ -507,9 +590,9 @@ impl YtmClient {
             .and_then(|cr| cr.rsplit('/').next())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let bytes = resp
-            .bytes()
+        let bytes = tokio::time::timeout(Duration::from_secs(4), resp.bytes())
             .await
+            .map_err(|_| format!("probe read timed out (rn={rn})"))?
             .map_err(|e| format!("probe read failed (rn={rn}): {e}"))?;
         if bytes.is_empty() {
             return Err(format!("empty 0-byte response body (rn={rn})"));
@@ -518,34 +601,89 @@ impl YtmClient {
         Ok((discovered_total, bytes.to_vec()))
     }
 
-    async fn probe_stream_readable(&self, stream: &mut ResolvedAudioStream) -> Result<(), String> {
-        const PROBE_END_BYTE: u64 = 65_535;
+    async fn probe_stream_readable(
+        &self,
+        source: &str,
+        stream: &mut ResolvedAudioStream,
+    ) -> Result<(), String> {
+        const PROBE_PREFIX_BYTES: usize = 16 * 1024;
+        const CHUNK0_SIZE: u64 = 1024 * 1024;
         let is_googlevideo = stream.url.contains("googlevideo.com");
-        let (discovered_total, mut prefix) = self
-            .fetch_probe_range(stream, is_googlevideo, 0, PROBE_END_BYTE, 0)
-            .await?;
 
-        if stream.content_length.is_none() {
-            stream.content_length = discovered_total;
-        }
-
-        // Verify that follow-up range requests also work before accepting the candidate; clients
-        // such as ANDROID_VR often pass byte 0 (`rn=0`) but return 403/EOF on chunk 1 (`rn=1`).
-        let first_len = prefix.len() as u64;
-        if is_googlevideo
-            && first_len == PROBE_END_BYTE + 1
-            && stream.content_length.is_none_or(|len| len > first_len)
-        {
+        // Clients such as ANDROID_VR often allow rn=0 and 403 on rn=1; check both in 1 parallel RTT.
+        if is_googlevideo && matches!(source, "ANDROID_VR" | "ANDROID") {
             let cont_end = stream
                 .content_length
-                .map_or(first_len + 1023, |len| (first_len + 1023).min(len - 1));
-            let (_total2, tail) = self
-                .fetch_probe_range(stream, true, first_len, cont_end, 1)
-                .await?;
-            prefix.extend_from_slice(&tail);
+                .map_or(17_407, |len| 17_407.min(len.saturating_sub(1)));
+            if cont_end > 16_383 {
+                let (r0, r1) = tokio::join!(
+                    self.fetch_probe_range(stream, true, 0, 16_383, 0),
+                    self.fetch_probe_range(stream, true, 16_384, cont_end, 1),
+                );
+                let (total0, mut prefix) = r0?;
+                let (_total1, tail) = r1?;
+                if stream.content_length.is_none() {
+                    stream.content_length = total0;
+                }
+                prefix.extend_from_slice(&tail);
+                stream.initial_bytes = prefix;
+                stream.live_response = None;
+                return Ok(());
+            }
+        }
+
+        let target_url = if is_googlevideo {
+            let end = stream
+                .content_length
+                .map_or(CHUNK0_SIZE - 1, |len| (CHUNK0_SIZE - 1).min(len.saturating_sub(1)));
+            append_youtube_range(&stream.url, 0, end, 0)
+        } else {
+            stream.url.clone()
+        };
+
+        // Timeout applies only to connecting and pulling the 16 KB prefix, keeping `resp` unbounded.
+        let mut resp = tokio::time::timeout(
+            Duration::from_secs(4),
+            stream_get_request(self.http_client(), &target_url, stream.user_agent).send(),
+        )
+        .await
+        .map_err(|_| "probe request timed out".to_owned())?
+        .map_err(|e| format!("probe request failed: {e}"))?;
+
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!("HTTP {status}"));
+        }
+
+        if stream.content_length.is_none() {
+            stream.content_length = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|cr| cr.rsplit('/').next())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| (!is_googlevideo).then(|| resp.content_length()).flatten());
+        }
+
+        let mut prefix = Vec::with_capacity(PROBE_PREFIX_BYTES);
+        let mut eof = false;
+        while prefix.len() < PROBE_PREFIX_BYTES {
+            match tokio::time::timeout(Duration::from_secs(4), resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => prefix.extend_from_slice(&chunk),
+                Ok(Ok(None)) => {
+                    eof = true;
+                    break;
+                }
+                Ok(Err(e)) => return Err(format!("probe read failed: {e}")),
+                Err(_) => return Err("probe read timed out".to_owned()),
+            }
+        }
+        if prefix.is_empty() {
+            return Err("empty 0-byte response body".to_owned());
         }
 
         stream.initial_bytes = prefix;
+        stream.live_response = (!eof).then(|| PendingStreamBody::new(resp));
         Ok(())
     }
 
@@ -575,13 +713,13 @@ impl YtmClient {
             mime_type: fmt.mime_type,
             bitrate: fmt.bitrate,
             initial_bytes: Vec::new(),
+            live_response: None,
         })
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamStrategy {
-    AutoFallback,
     Explicit(&'static str),
 }
 
@@ -591,16 +729,14 @@ fn stream_client_strategies(authenticated: bool) -> &'static [StreamStrategy] {
             StreamStrategy::Explicit("YTMUSIC"),
             StreamStrategy::Explicit("VISIONOS"),
             StreamStrategy::Explicit("IOS"),
-            StreamStrategy::AutoFallback,
             StreamStrategy::Explicit("ANDROID_VR"),
             StreamStrategy::Explicit("ANDROID"),
         ]
     } else {
-        // Prioritize VISIONOS/IOS adaptive formats directly, avoiding PO-token-blocked clients first.
+        // Go straight to VISIONOS/IOS adaptive formats without burning RTTs on redundant AutoFallback loops.
         &[
             StreamStrategy::Explicit("VISIONOS"),
             StreamStrategy::Explicit("IOS"),
-            StreamStrategy::AutoFallback,
             StreamStrategy::Explicit("ANDROID_VR"),
             StreamStrategy::Explicit("ANDROID"),
             StreamStrategy::Explicit("YTMUSIC"),
@@ -685,6 +821,7 @@ mod tests {
             content_length: Some(3_000_000),
             duration: Some(Duration::from_secs(180)),
             initial_bytes: Vec::new(),
+            live_response: None,
         };
         assert_eq!(stream.video_id, "vid");
         assert_eq!(stream.bitrate, 128_000);

@@ -52,6 +52,7 @@ enum WorkerCommand {
         content_length: Option<u64>,
         duration_hint: Option<Duration>,
         initial_bytes: Vec<u8>,
+        initial_response: Option<reqwest::Response>,
     },
     PlayFile {
         path: PathBuf,
@@ -137,6 +138,7 @@ impl AudioEngine {
         content_length: Option<u64>,
         duration_hint: Option<Duration>,
         initial_bytes: Vec<u8>,
+        initial_response: Option<reqwest::Response>,
     ) -> Result<(), AudioError> {
         self.tx
             .send(WorkerCommand::PlayHttp {
@@ -148,6 +150,7 @@ impl AudioEngine {
                 content_length,
                 duration_hint,
                 initial_bytes,
+                initial_response,
             })
             .map_err(|_| AudioError::WorkerDisconnected)
     }
@@ -323,6 +326,7 @@ fn worker_loop(
                     content_length,
                     duration_hint,
                     initial_bytes,
+                    initial_response,
                 } => {
                     let generation = reset_active_track(
                         &mut active_stream,
@@ -340,6 +344,7 @@ fn worker_loop(
                         user_agent,
                         content_length,
                         initial_bytes,
+                        initial_response,
                     );
                     active_stream = Some(handle.clone());
 

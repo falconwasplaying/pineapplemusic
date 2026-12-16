@@ -8,7 +8,7 @@ use gpui::RenderImage;
 use pm_core::{HomeFeed, SearchResults, Track};
 use pm_ytm::{
     AlbumDetail, ArtistDetail, DeviceAndUserCode, ExploreData, OAuth2ClientID, OAuth2Tokens,
-    PlaylistDetail, YtmClient,
+    PendingStreamBody, PlaylistDetail, YtmClient,
 };
 
 /// Primary sidebar navigation tabs.
@@ -161,6 +161,7 @@ pub enum BackendMsg {
         content_length: Option<u64>,
         duration: Option<std::time::Duration>,
         initial_bytes: Vec<u8>,
+        live_response: Option<PendingStreamBody>,
     },
     StreamFailed {
         video_id: String,

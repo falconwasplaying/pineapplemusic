@@ -115,6 +115,8 @@ pub struct PlaylistSummary {
 pub struct SearchResults {
     pub query: String,
     pub songs: Vec<Track>,
+    #[serde(default)]
+    pub videos: Vec<Track>,
     pub albums: Vec<AlbumSummary>,
     pub artists: Vec<ArtistSummary>,
     pub playlists: Vec<PlaylistSummary>,
