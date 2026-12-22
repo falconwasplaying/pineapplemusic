@@ -4,10 +4,12 @@ mod app;
 mod components;
 mod http_client;
 mod icons;
+mod image_cache;
 mod live_views;
 mod state;
 mod theme;
 mod views;
+mod webview_bridge;
 
 use std::sync::Arc;
 
@@ -78,6 +80,7 @@ fn main() {
         .init();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("failed to initialize tokio runtime");
@@ -131,13 +134,26 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
+                    let mut main_hwnd = None;
                     if let Ok(handle) = HasWindowHandle::window_handle(window) {
                         if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                            media_controls.set_window_hwnd(win32.hwnd.get());
+                            let raw = win32.hwnd.get();
+                            main_hwnd = Some(raw);
+                            media_controls.set_window_hwnd(raw);
                         }
                     }
                     let app = cx.new(|cx| {
-                        PineappleApp::new(rt, cfg_path, cfg, host, lyrics, cmd_rx, window, cx)
+                        PineappleApp::new(
+                            rt,
+                            cfg_path,
+                            cfg,
+                            host,
+                            lyrics,
+                            cmd_rx,
+                            main_hwnd,
+                            window,
+                            cx,
+                        )
                     });
                     let app_for_close = app.clone();
                     window.on_window_should_close(cx, move |window, cx| {

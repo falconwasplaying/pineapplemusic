@@ -905,7 +905,13 @@ pub fn render_topbar(
                     !is_authed,
                     false,
                     p,
-                    |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
+                    |this, _, cx| {
+                        if this.ytm.as_ref().is_some_and(|c| c.is_authenticated()) {
+                            this.select_nav_tab(NavTab::Plugins, cx);
+                        } else {
+                            this.open_web_sign_in(cx);
+                        }
+                    },
                     cx,
                 )),
         )
@@ -1082,7 +1088,13 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
                     && app.detail_page.is_none()
                     && app.nav_tab == NavTab::Plugins,
                 p,
-                |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
+                |this, _, cx| {
+                    if this.ytm.as_ref().is_some_and(|c| c.is_authenticated()) {
+                        this.select_nav_tab(NavTab::Plugins, cx);
+                    } else {
+                        this.open_web_sign_in(cx);
+                    }
+                },
                 cx,
             ))
             .into_any_element();
@@ -1124,7 +1136,7 @@ pub fn render_sidebar(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
                             .cursor(CursorStyle::PointingHand)
                             .hover(|s| s.bg(rgba(0xffffff24)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_nav_tab(NavTab::Plugins, cx);
+                                this.open_web_sign_in(cx);
                             }))
                             .child("Sign in"),
                     )
@@ -2601,9 +2613,9 @@ fn render_library_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                         .text_xs()
                         .text_color(p.text_muted)
                         .child(if is_authed {
-                            "Manage Google OAuth2 session, browser cookies, plugins, and audio settings in Account & Settings."
+                            "Signed in via Google session cookies. Manage account, plugins, and audio settings in Account & Settings."
                         } else {
-                            "Sign in with Google OAuth2 TV code or a Music cookie header to sync liked tracks and playlists."
+                            "Sign in with Google directly via the built-in WebView2 window to sync liked tracks and playlists."
                         }),
                 ),
         )
@@ -2618,7 +2630,13 @@ fn render_library_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
             !is_authed,
             false,
             p,
-            |this, _, cx| this.select_nav_tab(NavTab::Plugins, cx),
+            |this, _, cx| {
+                if this.ytm.as_ref().is_some_and(|c| c.is_authenticated()) {
+                    this.select_nav_tab(NavTab::Plugins, cx);
+                } else {
+                    this.open_web_sign_in(cx);
+                }
+            },
             cx,
         ));
 
@@ -3054,6 +3072,46 @@ fn render_plugins_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
                         .text_base()
                         .font_weight(gpui::FontWeight::BOLD)
                         .child("YouTube Music Account"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(if app.ytm.as_ref().is_some_and(|c| c.is_authenticated()) {
+                                    "Connected to YouTube Music with persisted session cookies (WebView2 worker keeps the session warm)."
+                                } else {
+                                    "Use the built-in Google sign-in window (recommended) or fall back to manual Cookie / OAuth device code."
+                                }),
+                        )
+                        .child(pill_btn(
+                            "auth_webview_action",
+                            Some(MaterialIcon::Person),
+                            Some(SharedString::from(
+                                if app.ytm.as_ref().is_some_and(|c| c.is_authenticated()) {
+                                    "Sign out"
+                                } else {
+                                    "Sign in with Google"
+                                },
+                            )),
+                            !app.ytm.as_ref().is_some_and(|c| c.is_authenticated()),
+                            false,
+                            p,
+                            |this, _, cx| {
+                                if this.ytm.as_ref().is_some_and(|c| c.is_authenticated()) {
+                                    this.web_sign_out(cx);
+                                } else {
+                                    this.open_web_sign_in(cx);
+                                }
+                            },
+                            cx,
+                        )),
                 )
                 .child(
                     div()

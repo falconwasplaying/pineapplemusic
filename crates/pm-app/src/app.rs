@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, RenderImage,
-    RetainAllImageCache, ScrollDelta, ScrollEvent, ScrollHandle, Window, WindowBounds, actions,
-    deferred, div, image_cache, point, prelude::*, px, size,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, RenderImage, ScrollDelta,
+    ScrollEvent, ScrollHandle, Window, WindowBounds, actions, deferred, div, image_cache, point,
+    prelude::*, px, size,
 };
 use pm_audio::{AudioEngine, AudioEvent};
 use pm_core::{
@@ -21,10 +21,12 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::components::{SliderState, TextInput, TextInputEvent};
+use crate::image_cache::{BoundedImageCache, DEFAULT_IMAGE_CACHE_CAPACITY};
 use crate::live_views::{PlaybackBarView, SpectrumView};
 use crate::state::{BackendMsg, DetailPage, EQ_PRESETS, NavTab, WatchTab};
 use crate::theme::{ThemePalette, next_theme_preset};
 use crate::views;
+use crate::webview_bridge::{WebViewBridge, WebViewEvent};
 
 actions!(
     pm_app,
@@ -194,7 +196,11 @@ pub struct PineappleApp {
     pub(crate) cookie_input: Entity<TextInput>,
     pub(crate) scrobble_token_input: Entity<TextInput>,
 
-    pub(crate) artwork_cache: Entity<RetainAllImageCache>,
+    pub(crate) artwork_cache: Entity<BoundedImageCache>,
+    pub(crate) webview: WebViewBridge,
+    pub(crate) webview_ready: bool,
+    pub(crate) webview_error: Option<String>,
+    active_cookie: Option<String>,
     pub(crate) player_bar: Entity<PlaybackBarView>,
     pub(crate) spectrum_view: Entity<SpectrumView>,
     pub(crate) eq_sliders: [SliderState; 10],
@@ -237,6 +243,7 @@ impl PineappleApp {
         plugin_host: Arc<PluginHost>,
         lyrics_plugin: Arc<LyricsPlugin>,
         plugin_cmd_rx: mpsc::UnboundedReceiver<PluginCommand>,
+        main_hwnd: Option<isize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -273,7 +280,13 @@ impl PineappleApp {
         snapshot.volume = config.audio.volume;
         snapshot.muted = config.audio.muted;
 
-        let artwork_cache = RetainAllImageCache::new(cx);
+        let artwork_cache = BoundedImageCache::new(DEFAULT_IMAGE_CACHE_CAPACITY, cx);
+        let (webview_tx, webview_rx) = mpsc::unbounded_channel();
+        let webview_dir = config_path
+            .parent()
+            .map(|p| p.join("webview2"))
+            .unwrap_or_else(|| AppConfig::default_config_dir().join("webview2"));
+        let webview = WebViewBridge::spawn(webview_dir, main_hwnd, webview_tx);
         let app_weak = cx.weak_entity();
         let bar_snapshot = snapshot.clone();
         let player_bar = cx.new(|_| PlaybackBarView::new(app_weak, bar_snapshot, palette));
@@ -310,6 +323,10 @@ impl PineappleApp {
             cookie_input,
             scrobble_token_input,
             artwork_cache,
+            webview,
+            webview_ready: false,
+            webview_error: None,
+            active_cookie: None,
             player_bar,
             spectrum_view,
             eq_sliders: std::array::from_fn(|_| SliderState::new()),
@@ -335,7 +352,7 @@ impl PineappleApp {
             oauth_pending: None,
         };
 
-        app.spawn_event_pump(backend_rx, audio_rx, plugin_cmd_rx, cx);
+        app.spawn_event_pump(backend_rx, audio_rx, plugin_cmd_rx, webview_rx, cx);
         app.connect_ytm(None);
         cx.observe_window_bounds(window, |this, window, cx| {
             if this.record_window_bounds(window, false) {
@@ -351,6 +368,7 @@ impl PineappleApp {
         mut backend_rx: mpsc::UnboundedReceiver<BackendMsg>,
         mut audio_rx: mpsc::UnboundedReceiver<AudioEvent>,
         mut plugin_cmd_rx: mpsc::UnboundedReceiver<PluginCommand>,
+        mut webview_rx: mpsc::UnboundedReceiver<WebViewEvent>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
@@ -371,6 +389,10 @@ impl PineappleApp {
                 while let Ok(cmd) = plugin_cmd_rx.try_recv() {
                     plugin_cmds.push(cmd);
                 }
+                let mut webview_events = Vec::new();
+                while let Ok(ev) = webview_rx.try_recv() {
+                    webview_events.push(ev);
+                }
 
                 let next_interval = this
                     .update(cx, |app, cx| {
@@ -389,6 +411,11 @@ impl PineappleApp {
                         }
                         for cmd in plugin_cmds {
                             app.handle_plugin_command(cmd, cx);
+                            root_dirty = true;
+                            live_dirty = true;
+                        }
+                        for ev in webview_events {
+                            app.handle_webview_event(ev, cx);
                             root_dirty = true;
                             live_dirty = true;
                         }
@@ -611,7 +638,7 @@ impl PineappleApp {
                         self.runtime.handle().clone(),
                         client.http_client().clone(),
                         url,
-                        Some(user_agent.to_owned()),
+                        Some(user_agent),
                         Some(mime_type),
                         content_length,
                         duration,
@@ -620,6 +647,23 @@ impl PineappleApp {
                     ) {
                         self.status_banner = Some(format!("Audio error: {err}"));
                     }
+                }
+            }
+            BackendMsg::StreamInnerTubeFailed { video_id, error } => {
+                let is_current = self
+                    .queue
+                    .current_track()
+                    .is_some_and(|t| t.video_id == video_id);
+                if !is_current {
+                    return;
+                }
+                if self.webview_ready && !error.contains("not a playable video ID") {
+                    warn!(%video_id, %error, "InnerTube stream lookup failed, falling back to WebView2");
+                    self.status_banner = Some("Resolving stream via web player...".to_owned());
+                    self.webview.resolve_stream(video_id);
+                } else {
+                    self.snapshot.status = PlaybackStatus::Stopped;
+                    self.status_banner = Some(format!("Stream error: {error}"));
                 }
             }
             BackendMsg::StreamFailed { video_id, error } => {
@@ -1023,7 +1067,7 @@ impl PineappleApp {
                     let _ = tx.send(BackendMsg::StreamReady {
                         video_id,
                         url: stream.url,
-                        user_agent: stream.user_agent,
+                        user_agent: stream.user_agent.to_owned(),
                         mime_type: stream.mime_type,
                         content_length: stream.content_length,
                         duration: stream.duration.or(duration_hint),
@@ -1032,7 +1076,7 @@ impl PineappleApp {
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(BackendMsg::StreamFailed {
+                    let _ = tx.send(BackendMsg::StreamInnerTubeFailed {
                         video_id,
                         error: err.to_string(),
                     });
@@ -1498,9 +1542,126 @@ impl PineappleApp {
         self.set_theme_preset(next, cx);
     }
 
+    fn handle_webview_event(&mut self, event: WebViewEvent, _cx: &mut Context<Self>) {
+        match event {
+            WebViewEvent::Ready => {
+                self.webview_ready = true;
+                self.webview_error = None;
+            }
+            WebViewEvent::Unavailable(err) => {
+                warn!(%err, "WebView2 bridge unavailable");
+                self.webview_ready = false;
+                self.webview_error = Some(err);
+            }
+            WebViewEvent::CookiesUpdated(cookie) => {
+                if cookie == self.active_cookie {
+                    return;
+                }
+                self.active_cookie = cookie.clone();
+                self.ytm_connecting = true;
+                self.status_banner = Some(if cookie.is_some() {
+                    "Signed in with Google — loading your library...".to_owned()
+                } else {
+                    "Signed out — switching to anonymous session...".to_owned()
+                });
+                self.connect_ytm(cookie);
+            }
+            WebViewEvent::SignInHidden => {
+                if self
+                    .status_banner
+                    .as_deref()
+                    .is_some_and(|s| s.contains("sign-in window"))
+                {
+                    self.status_banner = None;
+                }
+            }
+            WebViewEvent::StreamResolved {
+                video_id,
+                url,
+                user_agent,
+                mime_type,
+            } => {
+                let Some(track) = self.queue.current_track().cloned() else {
+                    return;
+                };
+                if track.video_id != video_id {
+                    return;
+                }
+                let Some(client) = self.ytm.clone() else {
+                    self.snapshot.status = PlaybackStatus::Stopped;
+                    self.status_banner = Some("YouTube Music client is not ready yet".to_owned());
+                    return;
+                };
+                let tx = self.backend_tx.clone();
+                let duration_hint = track.duration;
+                self.runtime.spawn(async move {
+                    match client
+                        .probe_direct_audio_url(&video_id, url.clone(), &user_agent, mime_type.clone())
+                        .await
+                    {
+                        Ok((content_length, initial_bytes, live_response)) => {
+                            let _ = tx.send(BackendMsg::StreamReady {
+                                video_id,
+                                url,
+                                user_agent,
+                                mime_type,
+                                content_length,
+                                duration: duration_hint,
+                                initial_bytes,
+                                live_response,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(BackendMsg::StreamFailed {
+                                video_id,
+                                error: err.to_string(),
+                            });
+                        }
+                    }
+                });
+            }
+            WebViewEvent::StreamResolveFailed { video_id, error } => {
+                let is_current = self
+                    .queue
+                    .current_track()
+                    .is_some_and(|t| t.video_id == video_id);
+                if is_current {
+                    self.snapshot.status = PlaybackStatus::Stopped;
+                    self.status_banner = Some(format!("Stream error: {error}"));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_web_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.webview_ready {
+            self.webview.show_sign_in();
+            self.status_banner = Some("Opening Google sign-in window...".to_owned());
+        } else {
+            self.select_nav_tab(NavTab::Plugins, cx);
+            let fallback = match &self.webview_error {
+                Some(err) => format!("WebView2 unavailable ({err}) — use Cookie or OAuth below."),
+                None => "WebView2 is still starting — try again in a moment or use Cookie/OAuth below.".to_owned(),
+            };
+            self.status_banner = Some(fallback);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn web_sign_out(&mut self, cx: &mut Context<Self>) {
+        self.webview.sign_out();
+        if !self.webview_ready {
+            self.active_cookie = None;
+            self.connect_ytm(None);
+        }
+        self.status_banner = Some("Signing out...".to_owned());
+        cx.notify();
+    }
+
     pub(crate) fn apply_cookie_auth(&mut self, cx: &mut Context<Self>) {
         let raw = self.cookie_input.read(cx).text().trim().to_owned();
         let cookie = (!raw.is_empty()).then_some(raw);
+        self.active_cookie = cookie.clone();
         self.ytm_connecting = true;
         self.status_banner = Some("Reconnecting YouTube Music session...".to_owned());
         self.connect_ytm(cookie);

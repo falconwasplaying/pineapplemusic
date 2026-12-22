@@ -156,12 +156,16 @@ pub enum BackendMsg {
     StreamReady {
         video_id: String,
         url: String,
-        user_agent: &'static str,
+        user_agent: String,
         mime_type: String,
         content_length: Option<u64>,
         duration: Option<std::time::Duration>,
         initial_bytes: Vec<u8>,
         live_response: Option<PendingStreamBody>,
+    },
+    StreamInnerTubeFailed {
+        video_id: String,
+        error: String,
     },
     StreamFailed {
         video_id: String,

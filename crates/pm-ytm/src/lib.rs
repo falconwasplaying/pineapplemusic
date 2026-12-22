@@ -687,6 +687,87 @@ impl YtmClient {
         Ok(())
     }
 
+    /// Verifies an externally resolved direct audio URL (e.g. from the WebView2 worker) and
+    /// hands off the live Chunk-0 HTTP response using the same single-request path as InnerTube.
+    pub async fn probe_direct_audio_url(
+        &self,
+        video_id: &str,
+        url: String,
+        user_agent: &str,
+        mime_type: String,
+    ) -> Result<(Option<u64>, Vec<u8>, Option<PendingStreamBody>), YtmError> {
+        const PROBE_PREFIX_BYTES: usize = 16 * 1024;
+        const CHUNK0_SIZE: u64 = 1024 * 1024;
+        let is_googlevideo = url.contains("googlevideo.com");
+        let target_url = if is_googlevideo {
+            append_youtube_range(&url, 0, CHUNK0_SIZE - 1, 0)
+        } else {
+            url.clone()
+        };
+
+        let mut resp = tokio::time::timeout(
+            Duration::from_secs(4),
+            stream_get_request(self.http_client(), &target_url, user_agent).send(),
+        )
+        .await
+        .map_err(|_| YtmError::StreamUnreachable("web stream probe timed out".to_owned()))?
+        .map_err(|e| YtmError::StreamUnreachable(format!("web stream probe failed: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(YtmError::StreamUnreachable(format!(
+                "web stream returned HTTP {status} ({mime_type})"
+            )));
+        }
+
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|cr| cr.rsplit('/').next())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| (!is_googlevideo).then(|| resp.content_length()).flatten());
+
+        let mut prefix = Vec::with_capacity(PROBE_PREFIX_BYTES);
+        let mut eof = false;
+        while prefix.len() < PROBE_PREFIX_BYTES {
+            match tokio::time::timeout(Duration::from_secs(4), resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => prefix.extend_from_slice(&chunk),
+                Ok(Ok(None)) => {
+                    eof = true;
+                    break;
+                }
+                Ok(Err(e)) => {
+                    return Err(YtmError::StreamUnreachable(format!(
+                        "web stream read failed: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(YtmError::StreamUnreachable(
+                        "web stream read timed out".to_owned(),
+                    ));
+                }
+            }
+        }
+        if prefix.is_empty() {
+            return Err(YtmError::StreamUnreachable(
+                "web stream returned empty 0-byte body".to_owned(),
+            ));
+        }
+
+        info!(
+            video_id,
+            source = "WEBVIEW2",
+            prebuffered_bytes = prefix.len(),
+            "selected verified web-resolved audio stream"
+        );
+        Ok((
+            content_length,
+            prefix,
+            (!eof).then(|| PendingStreamBody::new(resp)),
+        ))
+    }
+
     fn stream_from_format(
         video_id: &str,
         fmt: innertube_rs::StreamingFormat,
