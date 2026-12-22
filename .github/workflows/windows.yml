@@ -1,0 +1,83 @@
+name: Windows Build
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitignore"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".gitignore"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Cargo build profile
+        type: choice
+        default: release
+        options:
+          - release
+          - release-fast
+      run_tests:
+        description: Run workspace unit tests
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  PROFILE: ${{ inputs.profile || 'release' }}
+  RUN_TESTS: ${{ inputs.run_tests != false }}
+
+jobs:
+  build:
+    name: Build (${{ inputs.profile || 'release' }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Show preinstalled Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-${{ env.PROFILE }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run unit tests
+        if: env.RUN_TESTS == 'true'
+        run: cargo test --workspace --profile ${{ env.PROFILE }} --locked --lib --bins
+
+      - name: Build pineapplemusic.exe
+        run: cargo build --workspace --profile ${{ env.PROFILE }} --locked
+
+      - name: Upload executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pineapplemusic-windows-x64-${{ env.PROFILE }}
+          path: target/${{ env.PROFILE }}/pineapplemusic.exe
+          if-no-files-found: error
+          retention-days: 14
