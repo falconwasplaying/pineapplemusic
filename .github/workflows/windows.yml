@@ -40,7 +40,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   PROFILE: ${{ inputs.profile || 'release' }}
-  RUN_TESTS: ${{ inputs.run_tests != false }}
 
 jobs:
   build:
@@ -69,7 +68,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run unit tests
-        if: env.RUN_TESTS == 'true'
+        if: github.event_name != 'workflow_dispatch' || inputs.run_tests
         run: cargo test --workspace --profile ${{ env.PROFILE }} --locked --lib --bins
 
       - name: Build pineapplemusic.exe
