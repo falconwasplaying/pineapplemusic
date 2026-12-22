@@ -265,14 +265,6 @@ mod imp {
             }
         }
 
-        fn sync_bounds(&self) {
-            unsafe {
-                let mut rect = RECT::default();
-                let _ = GetClientRect(self.hwnd, &mut rect);
-                let _ = self.controller.SetBounds(rect);
-            }
-        }
-
         fn park_worker(state: &Rc<RefCell<Self>>) {
             // Drop the RefMut before any Win32/COM call because `ShowWindow` can synchronously
             // dispatch `WM_SIZE` back into `wnd_proc` on the same STA thread.
