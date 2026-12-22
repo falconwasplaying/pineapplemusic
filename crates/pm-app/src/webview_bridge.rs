@@ -241,52 +241,59 @@ mod imp {
             }
         }
 
-        fn center_on_parent(&self) {
-            unsafe {
-                let mut x = 160;
-                let mut y = 100;
-                if let Some(parent_raw) = self.parent_hwnd {
-                    let parent = HWND(parent_raw as *mut c_void);
-                    let mut pr = RECT::default();
-                    if GetWindowRect(parent, &mut pr).is_ok() {
-                        x = pr.left + ((pr.right - pr.left - POPUP_WIDTH) / 2).max(20);
-                        y = pr.top + ((pr.bottom - pr.top - POPUP_HEIGHT) / 2).max(20);
-                    }
-                }
-                let _ = SetWindowPos(self.hwnd, None, x, y, POPUP_WIDTH, POPUP_HEIGHT, Default::default());
+        fn take_resolve_cleanup(&mut self) -> Option<String> {
+            if let BridgeMode::Resolving { script_token, .. } = &mut self.mode {
+                script_token.take()
+            } else {
+                None
             }
         }
 
-        fn navigate(&self, url: &str) {
-            unsafe {
-                let _ = self.webview.Navigate(&HSTRING::from(url));
-            }
-        }
-
-        fn park_worker(&mut self) {
-            self.cleanup_resolve_script();
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), RESOLVE_TIMER_ID);
-                let _ = self.controller.SetIsVisible(false);
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            self.mode = BridgeMode::Idle;
-            self.navigate(WORKER_SHELL_URL);
-        }
-
-        fn cleanup_resolve_script(&mut self) {
-            if let BridgeMode::Resolving {
-                script_token: Some(token),
-                ..
-            } = &mut self.mode
+        fn remove_script(webview: &ICoreWebView2, token: Option<String>) {
+            if let Some(token) = token
+                && !token.is_empty()
             {
-                let token = std::mem::take(token);
                 unsafe {
-                    let _ = self
-                        .webview
-                        .RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(token));
+                    let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(token));
                 }
             }
+        }
+
+        fn navigate_url(webview: &ICoreWebView2, url: &str) {
+            unsafe {
+                let _ = webview.Navigate(&HSTRING::from(url));
+            }
+        }
+
+        fn sync_bounds(&self) {
+            unsafe {
+                let mut rect = RECT::default();
+                let _ = GetClientRect(self.hwnd, &mut rect);
+                let _ = self.controller.SetBounds(rect);
+            }
+        }
+
+        fn park_worker(state: &Rc<RefCell<Self>>) {
+            // Drop the RefMut before any Win32/COM call because `ShowWindow` can synchronously
+            // dispatch `WM_SIZE` back into `wnd_proc` on the same STA thread.
+            let (hwnd, controller, webview, script_token) = {
+                let mut st = state.borrow_mut();
+                let script_token = st.take_resolve_cleanup();
+                st.mode = BridgeMode::Idle;
+                (
+                    st.hwnd,
+                    st.controller.clone(),
+                    st.webview.clone(),
+                    script_token,
+                )
+            };
+            Self::remove_script(&webview, script_token);
+            unsafe {
+                let _ = KillTimer(Some(hwnd), RESOLVE_TIMER_ID);
+                let _ = controller.SetIsVisible(false);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            Self::navigate_url(&webview, WORKER_SHELL_URL);
         }
 
         fn fetch_cookies(state: &Rc<RefCell<Self>>, park_if_authed: bool, emit_always: bool) {
@@ -322,13 +329,19 @@ mod imp {
                 }
                 let header = build_cookie_header(&pairs);
                 let is_authed = header.is_some();
-                let mut st = state_cb.borrow_mut();
+                let (event_tx, should_park) = {
+                    let st = state_cb.borrow();
+                    (
+                        st.event_tx.clone(),
+                        park_if_authed && is_authed && matches!(st.mode, BridgeMode::SignIn),
+                    )
+                };
                 if emit_always || is_authed {
-                    let _ = st.event_tx.send(WebViewEvent::CookiesUpdated(header));
+                    let _ = event_tx.send(WebViewEvent::CookiesUpdated(header));
                 }
-                if park_if_authed && is_authed && matches!(st.mode, BridgeMode::SignIn) {
-                    st.park_worker();
-                    let _ = st.event_tx.send(WebViewEvent::SignInHidden);
+                if should_park {
+                    Self::park_worker(&state_cb);
+                    let _ = event_tx.send(WebViewEvent::SignInHidden);
                 }
                 Ok(())
             }));
@@ -338,105 +351,150 @@ mod imp {
         }
 
         fn show_sign_in(state: &Rc<RefCell<Self>>) {
-            let mut st = state.borrow_mut();
-            if let BridgeMode::Resolving { video_id, .. } = &st.mode {
-                let id = video_id.clone();
-                let _ = st.event_tx.send(WebViewEvent::StreamResolveFailed {
+            let (hwnd, parent_hwnd, controller, webview, event_tx, script_token, cancelled_id) = {
+                let mut st = state.borrow_mut();
+                let cancelled_id = match &st.mode {
+                    BridgeMode::Resolving { video_id, .. } => Some(video_id.clone()),
+                    _ => None,
+                };
+                let script_token = st.take_resolve_cleanup();
+                st.mode = BridgeMode::SignIn;
+                (
+                    st.hwnd,
+                    st.parent_hwnd,
+                    st.controller.clone(),
+                    st.webview.clone(),
+                    st.event_tx.clone(),
+                    script_token,
+                    cancelled_id,
+                )
+            };
+            if let Some(id) = cancelled_id {
+                let _ = event_tx.send(WebViewEvent::StreamResolveFailed {
                     video_id: id,
                     error: "cancelled for sign-in".to_owned(),
                 });
             }
-            st.cleanup_resolve_script();
+            Self::remove_script(&webview, script_token);
             unsafe {
-                let _ = KillTimer(Some(st.hwnd), RESOLVE_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), RESOLVE_TIMER_ID);
+                let mut x = 160;
+                let mut y = 100;
+                if let Some(parent_raw) = parent_hwnd {
+                    let parent = HWND(parent_raw as *mut c_void);
+                    let mut pr = RECT::default();
+                    if GetWindowRect(parent, &mut pr).is_ok() {
+                        x = pr.left + ((pr.right - pr.left - POPUP_WIDTH) / 2).max(20);
+                        y = pr.top + ((pr.bottom - pr.top - POPUP_HEIGHT) / 2).max(20);
+                    }
+                }
+                let _ = SetWindowPos(hwnd, None, x, y, POPUP_WIDTH, POPUP_HEIGHT, Default::default());
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                let _ = controller.SetBounds(rect);
+                let _ = controller.SetIsVisible(true);
+                let _ = SetForegroundWindow(hwnd);
             }
-            st.mode = BridgeMode::SignIn;
-            st.center_on_parent();
-            st.sync_bounds();
-            unsafe {
-                let _ = ShowWindow(st.hwnd, SW_SHOW);
-                let _ = st.controller.SetIsVisible(true);
-                let _ = SetForegroundWindow(st.hwnd);
-            }
-            st.navigate(SIGN_IN_URL);
+            Self::navigate_url(&webview, SIGN_IN_URL);
         }
 
         fn sign_out(state: &Rc<RefCell<Self>>) {
-            let mut st = state.borrow_mut();
-            if let Ok(wv2) = st.webview.cast::<ICoreWebView2_2>()
+            let (webview, event_tx) = {
+                let st = state.borrow();
+                (st.webview.clone(), st.event_tx.clone())
+            };
+            if let Ok(wv2) = webview.cast::<ICoreWebView2_2>()
                 && let Ok(manager) = unsafe { wv2.CookieManager() }
             {
                 let _ = unsafe { manager.DeleteAllCookies() };
             }
-            let _ = st.event_tx.send(WebViewEvent::CookiesUpdated(None));
-            st.park_worker();
+            let _ = event_tx.send(WebViewEvent::CookiesUpdated(None));
+            Self::park_worker(state);
         }
 
         fn resolve_stream(state: &Rc<RefCell<Self>>, video_id: String) {
-            {
+            let (hwnd, webview, event_tx, script_token, prev_id, blocked_by_signin) = {
                 let mut st = state.borrow_mut();
                 if matches!(st.mode, BridgeMode::SignIn) {
-                    let _ = st.event_tx.send(WebViewEvent::StreamResolveFailed {
-                        video_id,
-                        error: "sign-in window is active".to_owned(),
-                    });
-                    return;
+                    (
+                        st.hwnd,
+                        st.webview.clone(),
+                        st.event_tx.clone(),
+                        None,
+                        None,
+                        true,
+                    )
+                } else {
+                    let prev_id = match &st.mode {
+                        BridgeMode::Resolving { video_id: prev, .. } => Some(prev.clone()),
+                        _ => None,
+                    };
+                    let script_token = st.take_resolve_cleanup();
+                    st.mode = BridgeMode::Resolving {
+                        video_id: video_id.clone(),
+                        script_token: None,
+                    };
+                    (
+                        st.hwnd,
+                        st.webview.clone(),
+                        st.event_tx.clone(),
+                        script_token,
+                        prev_id,
+                        false,
+                    )
                 }
-                if let BridgeMode::Resolving {
-                    video_id: prev_id, ..
-                } = &st.mode
-                {
-                    let prev_id = prev_id.clone();
-                    let _ = st.event_tx.send(WebViewEvent::StreamResolveFailed {
-                        video_id: prev_id,
-                        error: "superseded by newer track".to_owned(),
-                    });
-                }
-                st.cleanup_resolve_script();
-                unsafe {
-                    let _ = KillTimer(Some(st.hwnd), RESOLVE_TIMER_ID);
-                    let _ = SetTimer(Some(st.hwnd), RESOLVE_TIMER_ID, RESOLVE_TIMEOUT_MS, None);
-                }
-                st.mode = BridgeMode::Resolving {
-                    video_id: video_id.clone(),
-                    script_token: None,
-                };
+            };
+            if blocked_by_signin {
+                let _ = event_tx.send(WebViewEvent::StreamResolveFailed {
+                    video_id,
+                    error: "sign-in window is active".to_owned(),
+                });
+                return;
+            }
+            if let Some(prev_id) = prev_id {
+                let _ = event_tx.send(WebViewEvent::StreamResolveFailed {
+                    video_id: prev_id,
+                    error: "superseded by newer track".to_owned(),
+                });
+            }
+            Self::remove_script(&webview, script_token);
+            unsafe {
+                let _ = KillTimer(Some(hwnd), RESOLVE_TIMER_ID);
+                let _ = SetTimer(Some(hwnd), RESOLVE_TIMER_ID, RESOLVE_TIMEOUT_MS, None);
             }
 
-            let webview = state.borrow().webview.clone();
             let state_cb = state.clone();
             let target_id = video_id.clone();
             let handler =
                 AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, token_pcw| {
-                    let mut st = state_cb.borrow_mut();
-                    let still_same = matches!(
-                        &st.mode,
-                        BridgeMode::Resolving { video_id: cur, .. } if cur == &target_id
-                    );
-                    if !still_same {
-                        if hr.is_ok() {
-                            let token = token_pcw.to_string();
-                            if !token.is_empty() {
-                                unsafe {
-                                    let _ = st
-                                        .webview
-                                        .RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(token));
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                    if hr.is_ok() {
-                        let token = token_pcw.to_string();
-                        if !token.is_empty()
+                    let token = if hr.is_ok() {
+                        Some(token_pcw.to_string()).filter(|t| !t.is_empty())
+                    } else {
+                        None
+                    };
+                    let (wv, still_same) = {
+                        let mut st = state_cb.borrow_mut();
+                        let still_same = matches!(
+                            &st.mode,
+                            BridgeMode::Resolving { video_id: cur, .. } if cur == &target_id
+                        );
+                        if still_same
+                            && let Some(t) = token.clone()
                             && let BridgeMode::Resolving { script_token, .. } = &mut st.mode
                         {
-                            *script_token = Some(token);
+                            *script_token = Some(t);
                         }
+                        (st.webview.clone(), still_same)
+                    };
+                    if !still_same {
+                        Self::remove_script(&wv, token);
+                        return Ok(());
                     }
-                    st.navigate(&format!(
-                        "https://music.youtube.com/watch?v={target_id}&feature=share"
-                    ));
+                    Self::navigate_url(
+                        &wv,
+                        &format!("https://music.youtube.com/watch?v={target_id}&feature=share"),
+                    );
                     Ok(())
                 }));
             let res = unsafe {
@@ -446,10 +504,10 @@ mod imp {
                 )
             };
             if res.is_err() {
-                let mut st = state.borrow_mut();
-                st.navigate(&format!(
-                    "https://music.youtube.com/watch?v={video_id}&feature=share"
-                ));
+                Self::navigate_url(
+                    &webview,
+                    &format!("https://music.youtube.com/watch?v={video_id}&feature=share"),
+                );
             }
         }
     }
@@ -471,81 +529,103 @@ mod imp {
     ) -> LRESULT {
         match msg {
             WM_SIZE => {
-                TLS_CTX.with(|slot| {
-                    if let Some(ctx) = slot.borrow().as_ref()
-                        && let Some(st) = ctx.state.borrow().as_ref()
-                    {
-                        st.borrow().sync_bounds();
-                    }
+                let state = TLS_CTX.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|ctx| ctx.state.borrow().clone())
                 });
+                if let Some(st) = state
+                    && let Ok(guard) = st.try_borrow()
+                {
+                    guard.sync_bounds();
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {
-                TLS_CTX.with(|slot| {
-                    if let Some(ctx) = slot.borrow().as_ref()
-                        && let Some(st) = ctx.state.borrow().as_ref()
-                    {
-                        let was_signin = matches!(st.borrow().mode, BridgeMode::SignIn);
-                        if was_signin {
-                            BridgeState::fetch_cookies(st, false, false);
-                            st.borrow_mut().park_worker();
-                            let _ = st.borrow().event_tx.send(WebViewEvent::SignInHidden);
-                        } else {
-                            st.borrow_mut().park_worker();
-                        }
-                    }
+                let state = TLS_CTX.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|ctx| ctx.state.borrow().clone())
                 });
+                if let Some(st) = state {
+                    let (was_signin, event_tx) = {
+                        let guard = st.borrow();
+                        (matches!(guard.mode, BridgeMode::SignIn), guard.event_tx.clone())
+                    };
+                    if was_signin {
+                        BridgeState::fetch_cookies(&st, false, false);
+                        BridgeState::park_worker(&st);
+                        let _ = event_tx.send(WebViewEvent::SignInHidden);
+                    } else {
+                        BridgeState::park_worker(&st);
+                    }
+                }
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == RESOLVE_TIMER_ID => {
-                TLS_CTX.with(|slot| {
-                    if let Some(ctx) = slot.borrow().as_ref()
-                        && let Some(st) = ctx.state.borrow().as_ref()
-                    {
-                        let timed_out_id = match &st.borrow().mode {
+                let state = TLS_CTX.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|ctx| ctx.state.borrow().clone())
+                });
+                if let Some(st) = state {
+                    let (timed_out_id, event_tx) = {
+                        let guard = st.borrow();
+                        let id = match &guard.mode {
                             BridgeMode::Resolving { video_id, .. } => Some(video_id.clone()),
                             _ => None,
                         };
-                        if let Some(video_id) = timed_out_id {
-                            st.borrow_mut().park_worker();
-                            let _ = st.borrow().event_tx.send(WebViewEvent::StreamResolveFailed {
-                                video_id,
-                                error: "web player did not expose an MP4 audio stream in time"
-                                    .to_owned(),
-                            });
-                        }
+                        (id, guard.event_tx.clone())
+                    };
+                    if let Some(video_id) = timed_out_id {
+                        BridgeState::park_worker(&st);
+                        let _ = event_tx.send(WebViewEvent::StreamResolveFailed {
+                            video_id,
+                            error: "web player did not expose an MP4 audio stream in time"
+                                .to_owned(),
+                        });
                     }
-                });
+                }
                 LRESULT(0)
             }
             WM_APP_CMD => {
+                // Drain commands and clone the state handle before releasing TLS/RefCell borrows
+                // so any synchronous Win32 message fired during execution can re-enter safely.
+                let (cmds, state) = TLS_CTX.with(|slot| {
+                    let slot_ref = slot.borrow();
+                    let Some(ctx) = slot_ref.as_ref() else {
+                        return (Vec::new(), None);
+                    };
+                    let mut cmds = Vec::new();
+                    while let Ok(cmd) = ctx.cmd_rx.try_recv() {
+                        cmds.push(cmd);
+                    }
+                    let state = ctx.state.borrow().clone();
+                    (cmds, state)
+                });
                 let mut should_quit = false;
-                TLS_CTX.with(|slot| {
-                    if let Some(ctx) = slot.borrow().as_ref() {
-                        while let Ok(cmd) = ctx.cmd_rx.try_recv() {
-                            match cmd {
-                                BridgeCmd::Quit => {
-                                    should_quit = true;
-                                }
-                                BridgeCmd::ShowSignIn => {
-                                    if let Some(st) = ctx.state.borrow().as_ref() {
-                                        BridgeState::show_sign_in(st);
-                                    }
-                                }
-                                BridgeCmd::SignOut => {
-                                    if let Some(st) = ctx.state.borrow().as_ref() {
-                                        BridgeState::sign_out(st);
-                                    }
-                                }
-                                BridgeCmd::ResolveStream { video_id } => {
-                                    if let Some(st) = ctx.state.borrow().as_ref() {
-                                        BridgeState::resolve_stream(st, video_id);
-                                    }
-                                }
+                for cmd in cmds {
+                    match cmd {
+                        BridgeCmd::Quit => {
+                            should_quit = true;
+                        }
+                        BridgeCmd::ShowSignIn => {
+                            if let Some(st) = &state {
+                                BridgeState::show_sign_in(st);
+                            }
+                        }
+                        BridgeCmd::SignOut => {
+                            if let Some(st) = &state {
+                                BridgeState::sign_out(st);
+                            }
+                        }
+                        BridgeCmd::ResolveStream { video_id } => {
+                            if let Some(st) = &state {
+                                BridgeState::resolve_stream(st, video_id);
                             }
                         }
                     }
-                });
+                }
                 if should_quit {
                     unsafe {
                         let _ = DestroyWindow(hwnd);
@@ -652,9 +732,9 @@ mod imp {
                     }
                 }
                 let clean_url = strip_range_params(&uri);
-                let mut st = state_res.borrow_mut();
-                st.park_worker();
-                let _ = st.event_tx.send(WebViewEvent::StreamResolved {
+                let event_tx = state_res.borrow().event_tx.clone();
+                BridgeState::park_worker(&state_res);
+                let _ = event_tx.send(WebViewEvent::StreamResolved {
                     video_id,
                     url: clean_url,
                     user_agent,
@@ -890,7 +970,8 @@ mod imp {
         }));
         *ctx.state.borrow_mut() = Some(state.clone());
         install_handlers(&state);
-        state.borrow().navigate(WORKER_SHELL_URL);
+        let initial_wv = state.borrow().webview.clone();
+        BridgeState::navigate_url(&initial_wv, WORKER_SHELL_URL);
         info!("Persistent WebView2 worker initialized");
         let _ = event_tx.send(WebViewEvent::Ready);
         BridgeState::fetch_cookies(&state, false, false);
