@@ -48,6 +48,17 @@ pub(crate) fn should_intercept_signin_document(uri: &str) -> bool {
         && !uri.contains("/signin")
 }
 
+/// Returns `true` when Google has redirected to an optional post-sign-in upsell/interstitial
+/// (e.g. home address prompt) so we can check if `music.youtube.com` cookies are already issued
+/// and close the popup immediately when possible.
+#[cfg(any(windows, test))]
+pub(crate) fn is_post_login_interstitial(uri: &str) -> bool {
+    uri.starts_with("https://gds.google.com/")
+        || uri.starts_with("https://myaccount.google.com/")
+        || uri.starts_with("https://accounts.google.com/interstitials/")
+        || uri.starts_with("https://accounts.google.com/signin/chrome/sync")
+}
+
 /// Assembles a `Cookie` request header when authenticated YouTube Music cookies are present.
 #[cfg(any(windows, test))]
 pub(crate) fn build_cookie_header(pairs: &[(String, String)]) -> Option<String> {
@@ -139,8 +150,9 @@ mod imp {
         AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
-        NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
-        WebResourceRequestedEventHandler, take_pwstr, wait_with_pump,
+        NavigationCompletedEventHandler, NavigationStartingEventHandler,
+        NewWindowRequestedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+        wait_with_pump,
     };
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::CreateSolidBrush;
@@ -157,8 +169,8 @@ mod imp {
     use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
     use super::{
-        WebViewEvent, build_cookie_header, is_music_origin, match_mp4_audio_stream,
-        should_intercept_signin_document, strip_range_params,
+        WebViewEvent, build_cookie_header, is_music_origin, is_post_login_interstitial,
+        match_mp4_audio_stream, should_intercept_signin_document, strip_range_params,
     };
 
     // Park on `about:blank` when idle so Chromium tears down the Google login / YouTube Music
@@ -784,7 +796,39 @@ mod imp {
             let _ = webview.add_WebResourceRequested(&resource_handler, &mut tok);
         }
 
-        // Capture authenticated cookies as soon as Google login returns to `music.youtube.com`.
+        // Cancel `music.youtube.com` top-level navigations during Sign-In before Service Workers
+        // or HTML commits can render YouTube Music inside the popup, and peek cookies early on
+        // Google upsell interstitials (e.g. `gds.google.com` home-address prompt).
+        let state_start = state.clone();
+        let nav_start_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let in_signin = matches!(state_start.borrow().mode, BridgeMode::SignIn);
+            if !in_signin {
+                return Ok(());
+            }
+            let mut uri_raw = PWSTR::null();
+            if unsafe { args.Uri(&mut uri_raw) }.is_ok() {
+                let uri = take_pwstr(uri_raw);
+                if should_intercept_signin_document(&uri) {
+                    debug!(%uri, "cancelling music.youtube.com navigation during sign-in");
+                    unsafe {
+                        let _ = args.SetCancel(true);
+                    }
+                    BridgeState::fetch_cookies(&state_start, true, false);
+                } else if is_post_login_interstitial(&uri) {
+                    debug!(%uri, "post-login Google interstitial detected, checking cookies");
+                    BridgeState::fetch_cookies(&state_start, true, false);
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_NavigationStarting(&nav_start_handler, &mut tok);
+        }
+
+        // Fallback cookie capture if Google lands on `music.youtube.com` or an interstitial.
         let state_nav = state.clone();
         let nav_handler = NavigationCompletedEventHandler::create(Box::new(move |wv, _| {
             let Some(wv) = wv else {
@@ -797,8 +841,8 @@ mod imp {
             let mut uri_raw = PWSTR::null();
             if unsafe { wv.Source(&mut uri_raw) }.is_ok() {
                 let uri = take_pwstr(uri_raw);
-                if is_music_origin(&uri) {
-                    debug!(%uri, "sign-in reached music.youtube.com, reading cookies");
+                if is_music_origin(&uri) || is_post_login_interstitial(&uri) {
+                    debug!(%uri, "sign-in completed on target origin, reading cookies");
                     BridgeState::fetch_cookies(&state_nav, true, false);
                 }
             }
@@ -1112,7 +1156,7 @@ pub use imp::WebViewBridge;
 #[cfg(test)]
 mod tests {
     use super::{
-        build_cookie_header, is_music_origin, match_mp4_audio_stream,
+        build_cookie_header, is_music_origin, is_post_login_interstitial, match_mp4_audio_stream,
         should_intercept_signin_document, strip_range_params,
     };
 
@@ -1171,5 +1215,11 @@ mod tests {
         assert!(should_intercept_signin_document("https://music.youtube.com/?source=pwa"));
         assert!(!should_intercept_signin_document("https://music.youtube.com/CheckCookie?continue=x"));
         assert!(!should_intercept_signin_document("https://accounts.google.com/ServiceLogin"));
+
+        assert!(is_post_login_interstitial("https://gds.google.com/web/homeaddress"));
+        assert!(is_post_login_interstitial("https://myaccount.google.com/interstitials/something"));
+        assert!(is_post_login_interstitial("https://accounts.google.com/interstitials/birthday"));
+        assert!(!is_post_login_interstitial("https://accounts.google.com/ServiceLogin"));
+        assert!(!is_post_login_interstitial("https://accounts.google.com/v3/signin/challenge/pwd"));
     }
 }
