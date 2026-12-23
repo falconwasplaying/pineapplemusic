@@ -36,6 +36,18 @@ pub(crate) fn is_music_origin(uri: &str) -> bool {
     uri.starts_with("https://music.youtube.com/") || uri == "https://music.youtube.com"
 }
 
+/// Returns `true` when a document navigation during Google Sign-In has landed on `music.youtube.com`
+/// (excluding any cookie/auth handshake paths) so we can serve a lightweight dark shell instead
+/// of loading the full YouTube Music SPA inside the login popup.
+#[cfg(any(windows, test))]
+pub(crate) fn should_intercept_signin_document(uri: &str) -> bool {
+    is_music_origin(uri)
+        && !uri.contains("CheckCookie")
+        && !uri.contains("SetSID")
+        && !uri.contains("RotateCookies")
+        && !uri.contains("/signin")
+}
+
 /// Assembles a `Cookie` request header when authenticated YouTube Music cookies are present.
 #[cfg(any(windows, test))]
 pub(crate) fn build_cookie_header(pairs: &[(String, String)]) -> Option<String> {
@@ -117,11 +129,11 @@ mod imp {
     use tokio::sync::mpsc;
     use tracing::{debug, info, warn};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET, CreateCoreWebView2EnvironmentWithOptions,
-        ICoreWebView2, ICoreWebView2_2, ICoreWebView2_8, ICoreWebView2Controller,
-        ICoreWebView2Environment, ICoreWebView2Settings,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+        CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_2, ICoreWebView2_8,
+        ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Settings,
     };
     use webview2_com::{
         AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
@@ -146,17 +158,20 @@ mod imp {
 
     use super::{
         WebViewEvent, build_cookie_header, is_music_origin, match_mp4_audio_stream,
-        strip_range_params,
+        should_intercept_signin_document, strip_range_params,
     };
 
-    const WORKER_SHELL_URL: &str = "https://music.youtube.com/__pm_worker";
-    const WORKER_SHELL_HTML: &str =
-        "<!doctype html><html><head><meta charset=utf-8><title>pm-worker</title></head><body></body></html>";
+    // Park on `about:blank` when idle so Chromium tears down the Google login / YouTube Music
+    // renderer heap, GPU textures, and AudioService while keeping the browser process & cookies warm.
+    const PARKED_URL: &str = "about:blank";
+    const SIGN_IN_FINISH_HTML: &str = "<!doctype html><html><head><meta charset=utf-8><title>Signing in…</title><style>html,body{margin:0;height:100%;background:#030303;color:#f1f1f1;font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;font-size:14px}</style></head><body>Finishing sign-in…</body></html>";
     const SIGN_IN_URL: &str =
         "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
     const MUSIC_COOKIE_URI: &str = "https://music.youtube.com";
 
-    // Balanced low-RAM flags that keep WebView2 always on and avoid disk swap-outs or SwiftShader CPU churn.
+    // Balanced flags keeping WebView2 always on with zero disk swap-outs or SwiftShader CPU churn.
+    // `max-old-space-size=256` is only a ceiling (idle `about:blank` stays minimal) while giving
+    // Google Sign-In headroom so it avoids GC/OOM stalls.
     const BROWSER_ARGS: &str = concat!(
         "--renderer-process-limit=1 ",
         "--process-per-site ",
@@ -167,12 +182,10 @@ mod imp {
         "--disable-default-apps ",
         "--disable-sync ",
         "--disable-translate ",
-        "--disable-crash-reporter ",
-        "--disable-breakpad ",
-        "--disable-features=msEdgeSidebarV2,OptimizationHints,MediaRouter,AutofillServerCommunication,HeavyAdIntervention,InterestFeedV2,msHubApps,CalculateNativeWinOcclusion,Translate,BackForwardCache,SpareRendererForSitePerProcess ",
+        "--disable-features=msEdgeSidebarV2,OptimizationHints,MediaRouter,AutofillServerCommunication,HeavyAdIntervention,InterestFeedV2,msHubApps,Translate,BackForwardCache,SpareRendererForSitePerProcess ",
         "--mute-audio ",
         "--disk-cache-size=16777216 ",
-        "--js-flags=\"--max-old-space-size=128\""
+        "--js-flags=\"--max-old-space-size=256\""
     );
 
     // Forces YouTube's web player to pick MP4/AAC (supported by `pm-audio`) and prevents audio/video decoding.
@@ -289,7 +302,7 @@ mod imp {
                 let _ = controller.SetIsVisible(false);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
-            Self::navigate_url(&webview, WORKER_SHELL_URL);
+            Self::navigate_url(&webview, PARKED_URL);
         }
 
         fn fetch_cookies(state: &Rc<RefCell<Self>>, park_if_authed: bool, emit_always: bool) {
@@ -664,8 +677,8 @@ mod imp {
             }
         }
 
-        // Intercept the 1 KB worker shell on the real `music.youtube.com` origin and filter
-        // requests during hidden stream resolution.
+        // Intercept post-login `music.youtube.com` documents so the full SPA never renders inside
+        // the Sign-In popup, and filter heavy assets during hidden stream resolution.
         let state_res = state.clone();
         let env_res = env.clone();
         let resource_handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -677,8 +690,25 @@ mod imp {
             unsafe { req.Uri(&mut uri_raw)? };
             let uri = take_pwstr(uri_raw);
 
-            if uri.starts_with(WORKER_SHELL_URL) {
-                let html_bytes = WORKER_SHELL_HTML.as_bytes();
+            let (in_signin, resolving_id) = {
+                let st = state_res.borrow();
+                match &st.mode {
+                    BridgeMode::SignIn => (true, None),
+                    BridgeMode::Resolving { video_id, .. } => (false, Some(video_id.clone())),
+                    BridgeMode::Idle => (false, None),
+                }
+            };
+
+            let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+            unsafe {
+                let _ = args.ResourceContext(&mut ctx);
+            }
+
+            if in_signin
+                && ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                && should_intercept_signin_document(&uri)
+            {
+                let html_bytes = SIGN_IN_FINISH_HTML.as_bytes();
                 let stream = unsafe { SHCreateMemStream(Some(html_bytes)) };
                 if let Ok(resp) = unsafe {
                     env_res.CreateWebResourceResponse(
@@ -695,13 +725,6 @@ mod imp {
                 return Ok(());
             }
 
-            let resolving_id = {
-                let st = state_res.borrow();
-                match &st.mode {
-                    BridgeMode::Resolving { video_id, .. } => Some(video_id.clone()),
-                    _ => None,
-                }
-            };
             let Some(video_id) = resolving_id else {
                 return Ok(());
             };
@@ -739,10 +762,6 @@ mod imp {
                 return Ok(());
             }
 
-            let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-            unsafe {
-                let _ = args.ResourceContext(&mut ctx);
-            }
             let is_heavy_asset = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
                 || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT
                 || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET
@@ -778,7 +797,7 @@ mod imp {
             let mut uri_raw = PWSTR::null();
             if unsafe { wv.Source(&mut uri_raw) }.is_ok() {
                 let uri = take_pwstr(uri_raw);
-                if is_music_origin(&uri) && !uri.starts_with(WORKER_SHELL_URL) {
+                if is_music_origin(&uri) {
                     debug!(%uri, "sign-in reached music.youtube.com, reading cookies");
                     BridgeState::fetch_cookies(&state_nav, true, false);
                 }
@@ -967,7 +986,7 @@ mod imp {
         *ctx.state.borrow_mut() = Some(state.clone());
         install_handlers(&state);
         let initial_wv = state.borrow().webview.clone();
-        BridgeState::navigate_url(&initial_wv, WORKER_SHELL_URL);
+        BridgeState::navigate_url(&initial_wv, PARKED_URL);
         info!("Persistent WebView2 worker initialized");
         let _ = event_tx.send(WebViewEvent::Ready);
         BridgeState::fetch_cookies(&state, false, false);
@@ -1093,7 +1112,8 @@ pub use imp::WebViewBridge;
 #[cfg(test)]
 mod tests {
     use super::{
-        build_cookie_header, is_music_origin, match_mp4_audio_stream, strip_range_params,
+        build_cookie_header, is_music_origin, match_mp4_audio_stream,
+        should_intercept_signin_document, strip_range_params,
     };
 
     #[test]
@@ -1146,5 +1166,10 @@ mod tests {
 
         assert!(is_music_origin("https://music.youtube.com/"));
         assert!(!is_music_origin("https://accounts.google.com/ServiceLogin"));
+
+        assert!(should_intercept_signin_document("https://music.youtube.com/"));
+        assert!(should_intercept_signin_document("https://music.youtube.com/?source=pwa"));
+        assert!(!should_intercept_signin_document("https://music.youtube.com/CheckCookie?continue=x"));
+        assert!(!should_intercept_signin_document("https://accounts.google.com/ServiceLogin"));
     }
 }
