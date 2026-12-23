@@ -156,16 +156,20 @@ mod imp {
         "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
     const MUSIC_COOKIE_URI: &str = "https://music.youtube.com";
 
-    // Balanced low-RAM flags that avoid V8 GC thrashing, disk swap-outs, and SwiftShader CPU use.
+    // Balanced low-RAM flags that keep WebView2 always on and avoid disk swap-outs or SwiftShader CPU churn.
     const BROWSER_ARGS: &str = concat!(
         "--renderer-process-limit=1 ",
         "--process-per-site ",
+        "--no-first-run ",
         "--disable-extensions ",
         "--disable-background-networking ",
         "--disable-component-update ",
         "--disable-default-apps ",
         "--disable-sync ",
         "--disable-translate ",
+        "--disable-crash-reporter ",
+        "--disable-breakpad ",
+        "--disable-features=msEdgeSidebarV2,OptimizationHints,MediaRouter,AutofillServerCommunication,HeavyAdIntervention,InterestFeedV2,msHubApps,CalculateNativeWinOcclusion,Translate,BackForwardCache,SpareRendererForSitePerProcess ",
         "--mute-audio ",
         "--disk-cache-size=16777216 ",
         "--js-flags=\"--max-old-space-size=128\""

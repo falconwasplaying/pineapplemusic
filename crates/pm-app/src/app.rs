@@ -22,7 +22,9 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::components::{SliderState, TextInput, TextInputEvent};
-use crate::image_cache::{BoundedImageCache, DEFAULT_IMAGE_CACHE_CAPACITY};
+use crate::image_cache::{
+    BoundedImageCache, DEFAULT_IMAGE_CACHE_CAPACITY, optimize_artwork_url,
+};
 use crate::live_views::{PlaybackBarView, SpectrumView};
 use crate::state::{BackendMsg, DetailPage, EQ_PRESETS, NavTab, WatchTab};
 use crate::theme::{ThemePalette, next_theme_preset};
@@ -540,7 +542,10 @@ impl PineappleApp {
                 self.status_banner = None;
                 self.dispatch_plugin_event(PluginEvent::AppStarted);
                 self.load_home();
-                self.load_explore();
+                self.explore_page = None;
+                if self.nav_tab == NavTab::Explore {
+                    self.load_explore();
+                }
             }
             BackendMsg::YtmReady(Err(err)) => {
                 error!(%err, "failed to connect to InnerTube");
@@ -901,6 +906,7 @@ impl PineappleApp {
         {
             return;
         }
+        let fetch_url = optimize_artwork_url(&url, 152);
         let client = self
             .ytm
             .as_ref()
@@ -908,7 +914,7 @@ impl PineappleApp {
             .unwrap_or_default();
         let tx = self.backend_tx.clone();
         self.runtime.spawn(async move {
-            let Ok(resp) = client.get(&url).send().await else {
+            let Ok(resp) = client.get(&fetch_url).send().await else {
                 return;
             };
             let Ok(bytes) = resp.bytes().await else {
@@ -1649,7 +1655,9 @@ impl PineappleApp {
         if switching_view {
             self.bump_view_transition();
         }
-        if tab == NavTab::Lyrics {
+        if tab == NavTab::Explore && self.explore_page.is_none() {
+            self.load_explore();
+        } else if tab == NavTab::Lyrics {
             self.last_lyric_active_idx = self
                 .lyrics
                 .as_ref()

@@ -19,6 +19,7 @@ use pm_core::{
 use crate::app::{PineappleApp, ScrollPane};
 use crate::components::horizontal_slider;
 use crate::icons::{MaterialIcon, material_icon};
+use crate::image_cache::optimize_artwork_url;
 use crate::state::{DetailPage, EQ_PRESETS, NavTab, WatchTab};
 use crate::theme::{THEME_PRESETS, ThemePalette};
 
@@ -223,7 +224,8 @@ fn carousel_arrow_btn(
 
 pub(crate) fn artwork(url: Option<&str>, size_px: f32, radius_px: f32, p: ThemePalette) -> AnyElement {
     if let Some(src) = url.filter(|u| !u.is_empty()) {
-        img(src.to_owned())
+        let sized = optimize_artwork_url(src, size_px.ceil().max(1.0) as u32);
+        img(sized)
             .size(px(size_px))
             .flex_shrink_0()
             .rounded(px(radius_px))
@@ -1430,7 +1432,7 @@ fn render_ambient_backdrop(app: &PineappleApp, vh: f32, p: ThemePalette) -> Opti
                 let url = artist.background_url.as_deref()?;
                 return Some(render_ambient_layer(
                     format!("ambient_artist:{url}"),
-                    url.to_owned(),
+                    optimize_artwork_url(url, 320),
                     bg_h,
                     home_scrim_h,
                     p,
@@ -1440,7 +1442,7 @@ fn render_ambient_backdrop(app: &PineappleApp, vh: f32, p: ThemePalette) -> Opti
                 let url = page.background_url.as_deref()?;
                 return Some(render_ambient_layer(
                     format!("ambient_browse:{url}"),
-                    url.to_owned(),
+                    optimize_artwork_url(url, 320),
                     bg_h,
                     home_scrim_h,
                     p,
@@ -1453,7 +1455,7 @@ fn render_ambient_backdrop(app: &PineappleApp, vh: f32, p: ThemePalette) -> Opti
         if let Some(url) = app.home_background_url.as_deref() {
             return Some(render_ambient_layer(
                 format!("ambient_home:{url}"),
-                url.to_owned(),
+                optimize_artwork_url(url, 320),
                 bg_h,
                 home_scrim_h,
                 p,

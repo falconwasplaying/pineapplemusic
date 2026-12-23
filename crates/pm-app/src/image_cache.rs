@@ -9,8 +9,60 @@ use gpui::{
     RetainAllImageCache, Window, hash,
 };
 
-/// Default ceiling on simultaneously retained decoded images (covers ~2–3 full views without churn).
-pub const DEFAULT_IMAGE_CACHE_CAPACITY: usize = 96;
+/// Default ceiling on simultaneously retained decoded images (covers a full screen + scroll buffer).
+pub const DEFAULT_IMAGE_CACHE_CAPACITY: usize = 64;
+
+/// Rewrites Google CDN (`googleusercontent.com` / `ggpht.com`) image URLs to match the rendered
+/// widget dimensions so GPUI never downloads or decodes multi-megabyte covers for 44–152 px slots.
+pub fn optimize_artwork_url(url: &str, target_px: u32) -> String {
+    let is_google_cdn = url.contains("googleusercontent.com/") || url.contains("ggpht.com/");
+    if !is_google_cdn {
+        return url.to_owned();
+    }
+    let bucket = match target_px {
+        0..=48 => 96,
+        49..=72 => 144,
+        73..=160 => 226,
+        _ => 544,
+    };
+    let Some(eq_idx) = url.rfind('=') else {
+        return url.to_owned();
+    };
+    let suffix = &url[eq_idx + 1..];
+    if suffix.contains('/') || suffix.is_empty() {
+        return url.to_owned();
+    }
+    let is_wh = suffix.starts_with('w') && suffix.contains("-h");
+    let is_s = suffix.starts_with('s')
+        && suffix
+            .chars()
+            .nth(1)
+            .is_some_and(|c| c.is_ascii_digit());
+    if !is_wh && !is_s {
+        return url.to_owned();
+    }
+    if is_wh {
+        let mut parts = suffix[1..].split('-');
+        let orig_w = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let orig_h = parts
+            .next()
+            .and_then(|s| s.strip_prefix('h'))
+            .and_then(|s| s.parse::<u32>().ok());
+        if let (Some(w), Some(h)) = (orig_w, orig_h)
+            && w > 0
+            && h > 0
+            && w != h
+        {
+            let (nw, nh) = if w > h {
+                (bucket, ((u64::from(bucket) * u64::from(h)) / u64::from(w)).max(1) as u32)
+            } else {
+                (((u64::from(bucket) * u64::from(w)) / u64::from(h)).max(1) as u32, bucket)
+            };
+            return format!("{}=w{nw}-h{nh}-l90-rj", &url[..eq_idx]);
+        }
+    }
+    format!("{}=w{bucket}-h{bucket}-l90-rj", &url[..eq_idx])
+}
 
 /// Pure LRU index tracking access epochs so eviction behavior can be unit tested without a window.
 #[derive(Debug)]
@@ -101,7 +153,34 @@ impl ImageCache for BoundedImageCache {
 mod tests {
     use gpui::{Resource, hash};
 
-    use super::LruIndex;
+    use super::{LruIndex, optimize_artwork_url};
+
+    #[test]
+    fn optimizes_google_cdn_artwork_dimensions_by_target_size() {
+        let row = optimize_artwork_url(
+            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj",
+            44,
+        );
+        assert_eq!(row, "https://lh3.googleusercontent.com/abc=w96-h96-l90-rj");
+
+        let card = optimize_artwork_url(
+            "https://lh3.googleusercontent.com/abc=w1200-h1200-p-l90-rj",
+            152,
+        );
+        assert_eq!(card, "https://lh3.googleusercontent.com/abc=w226-h226-l90-rj");
+
+        let square = optimize_artwork_url("https://yt3.googleusercontent.com/xyz=s900-c", 40);
+        assert_eq!(square, "https://yt3.googleusercontent.com/xyz=w96-h96-l90-rj");
+
+        let hero = optimize_artwork_url(
+            "https://lh3.googleusercontent.com/hero=w1440-h810-l90-rj",
+            320,
+        );
+        assert_eq!(hero, "https://lh3.googleusercontent.com/hero=w544-h306-l90-rj");
+
+        let non_google = "https://i.ytimg.com/vi/xm4xk-GE6rY/hqdefault.jpg?sqp=abc=123";
+        assert_eq!(optimize_artwork_url(non_google, 44), non_google);
+    }
 
     #[test]
     fn lru_index_evicts_least_recently_used_entry() {
