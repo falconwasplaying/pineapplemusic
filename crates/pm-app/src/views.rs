@@ -12,7 +12,8 @@ use gpui::{
 };
 use pm_core::config::EQ_BAND_FREQUENCIES_HZ;
 use pm_core::{
-    AlbumSummary, ArtistSummary, PlaybackStatus, PlaylistSummary, Track,
+    AlbumSummary, ArtistSummary, BrowseItem, BrowsePage, BrowseShelf, BrowseTarget, PlaybackStatus,
+    PlaylistSummary, ShelfLayout, Track,
 };
 
 use crate::app::{PineappleApp, ScrollPane};
@@ -33,10 +34,6 @@ const QUICK_SEARCH_TOPICS: &[&str] = &[
     "Sad",
     "Focus",
     "Sleep",
-];
-
-const MOOD_ACCENTS: &[u32] = &[
-    0xff0033, 0x3ea6ff, 0x2ba640, 0xfbbf24, 0xc084fc, 0xfb7185, 0x38bdf8, 0xf97316,
 ];
 
 // Critically damped (~200 ms settle) spring matching `music.youtube.com` bar opacity transitions.
@@ -292,10 +289,12 @@ fn shelf_header(
         .when_some(right_slot, |el, right| el.child(right))
 }
 
-fn render_compact_track_row(
+#[allow(clippy::too_many_arguments)]
+fn render_compact_track_row_custom(
     id_prefix: &str,
     idx: usize,
     track: &Track,
+    subtitle_override: Option<&str>,
     is_current: bool,
     is_downloading: bool,
     show_duration: bool,
@@ -306,14 +305,19 @@ fn render_compact_track_row(
     let queue_track = track.clone();
     let dl_track = track.clone();
     let thumb = track.best_thumbnail().map(|t| t.url.as_str());
-    let mut sub_parts = vec![track.artists_display()];
-    if let Some(alb) = &track.album {
-        sub_parts.push(alb.title.clone());
-    }
-    if !show_duration && track.duration.is_some() {
-        sub_parts.push(track.duration_display());
-    }
-    let subtitle = sub_parts.join(" • ");
+    let subtitle = match subtitle_override.filter(|s| !s.is_empty()) {
+        Some(exact) => exact.to_owned(),
+        None => {
+            let mut sub_parts = vec![track.artists_display()];
+            if let Some(alb) = &track.album {
+                sub_parts.push(alb.title.clone());
+            }
+            if !show_duration && track.duration.is_some() {
+                sub_parts.push(track.duration_display());
+            }
+            sub_parts.join(" • ")
+        }
+    };
     let dur = track.duration_display();
 
     div()
@@ -418,6 +422,30 @@ fn render_compact_track_row(
             move |this, _, cx| this.download_track(dl_track.clone(), cx),
             cx,
         ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_compact_track_row(
+    id_prefix: &str,
+    idx: usize,
+    track: &Track,
+    is_current: bool,
+    is_downloading: bool,
+    show_duration: bool,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    render_compact_track_row_custom(
+        id_prefix,
+        idx,
+        track,
+        None,
+        is_current,
+        is_downloading,
+        show_duration,
+        p,
+        cx,
+    )
 }
 
 fn render_track_grid(
@@ -596,6 +624,20 @@ fn render_carousel_shelf(
     p: ThemePalette,
     cx: &mut Context<PineappleApp>,
 ) -> Div {
+    render_carousel_shelf_with_action(app, shelf_key, strapline, title, None, cards, p, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_carousel_shelf_with_action(
+    app: &PineappleApp,
+    shelf_key: &str,
+    strapline: Option<&str>,
+    title: impl Into<SharedString>,
+    extra_action: Option<AnyElement>,
+    cards: Vec<AnyElement>,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Div {
     let page_size: usize = if app.sidebar_collapsed { 6 } else { 5 };
     let total = cards.len();
     let offset = app
@@ -609,37 +651,48 @@ fn render_carousel_shelf(
 
     let key_prev = shelf_key.to_owned();
     let key_next = shelf_key.to_owned();
-    let controls = if total > page_size {
-        Some(
+    let arrows = (total > page_size).then(|| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(carousel_arrow_btn(
+                SharedString::from(format!("shelf_prev_{shelf_key}")),
+                MaterialIcon::ChevronLeft,
+                can_prev,
+                p,
+                move |this, _, cx| {
+                    this.page_shelf(key_prev.clone(), -(page_size as isize), total, page_size, cx)
+                },
+                cx,
+            ))
+            .child(carousel_arrow_btn(
+                SharedString::from(format!("shelf_next_{shelf_key}")),
+                MaterialIcon::ChevronRight,
+                can_next,
+                p,
+                move |this, _, cx| {
+                    this.page_shelf(key_next.clone(), page_size as isize, total, page_size, cx)
+                },
+                cx,
+            ))
+            .into_any_element()
+    });
+    let controls = match (extra_action, arrows) {
+        (Some(act), Some(arr)) => Some(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .child(carousel_arrow_btn(
-                    SharedString::from(format!("shelf_prev_{shelf_key}")),
-                    MaterialIcon::ChevronLeft,
-                    can_prev,
-                    p,
-                    move |this, _, cx| {
-                        this.page_shelf(key_prev.clone(), -(page_size as isize), total, page_size, cx)
-                    },
-                    cx,
-                ))
-                .child(carousel_arrow_btn(
-                    SharedString::from(format!("shelf_next_{shelf_key}")),
-                    MaterialIcon::ChevronRight,
-                    can_next,
-                    p,
-                    move |this, _, cx| {
-                        this.page_shelf(key_next.clone(), page_size as isize, total, page_size, cx)
-                    },
-                    cx,
-                ))
+                .gap_3()
+                .child(act)
+                .child(arr)
                 .into_any_element(),
-        )
-    } else {
-        None
+        ),
+        (Some(act), None) => Some(act),
+        (None, Some(arr)) => Some(arr),
+        (None, None) => None,
     };
 
     let visible_cards = cards.into_iter().skip(offset).take(page_size);
@@ -1487,14 +1540,493 @@ pub fn render_main_content(
         .into_any_element()
 }
 
+fn map_nav_icon(icon_type: Option<&str>) -> Option<MaterialIcon> {
+    match icon_type? {
+        "NEW_RELEASE" | "NEW_RELEASES" | "RELEASE" => Some(MaterialIcon::NewReleases),
+        "TRENDING_UP" | "CHART" | "CHARTS" | "ANALYTICS" => Some(MaterialIcon::TrendingUp),
+        "MOOD" | "SENTIMENT_SATISFIED" | "MUSIC_SHUFFLE" => Some(MaterialIcon::Mood),
+        "PODCASTS" | "PODCAST" | "RADIO" => Some(MaterialIcon::Radio),
+        "LIBRARY_MUSIC" => Some(MaterialIcon::LibraryMusic),
+        _ => None,
+    }
+}
+
+fn render_browse_item_card(
+    id_prefix: &str,
+    idx: usize,
+    item: &BrowseItem,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Option<AnyElement> {
+    match item {
+        BrowseItem::Card {
+            title,
+            subtitle,
+            target,
+            thumbnails,
+            is_artist,
+            ..
+        } => {
+            let thumb = thumbnails.first().map(|t| t.url.as_str());
+            let target_owned = target.clone();
+            let title_owned = title.clone();
+            let subtitle_owned = subtitle.clone();
+            let thumbs_owned = thumbnails.clone();
+            Some(
+                render_shelf_card(
+                    SharedString::from(format!("{id_prefix}_card_{idx}")),
+                    thumb,
+                    title.clone(),
+                    subtitle.clone(),
+                    *is_artist,
+                    p,
+                    move |this, _, cx| match &target_owned {
+                        BrowseTarget::Video { video_id, .. } => this.play_browse_card(
+                            video_id.clone(),
+                            title_owned.clone(),
+                            subtitle_owned.clone(),
+                            thumbs_owned.clone(),
+                            cx,
+                        ),
+                        other => this.open_browse_target(other.clone(), cx),
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            )
+        }
+        BrowseItem::Track {
+            track, subtitle, ..
+        } => {
+            let thumb = track.best_thumbnail().map(|t| t.url.as_str());
+            let play_track = track.clone();
+            Some(
+                render_shelf_card(
+                    SharedString::from(format!("{id_prefix}_trkcard_{idx}")),
+                    thumb,
+                    track.title.clone(),
+                    subtitle.clone(),
+                    false,
+                    p,
+                    move |this, _, cx| this.play_track_now(play_track.clone(), cx),
+                    cx,
+                )
+                .into_any_element(),
+            )
+        }
+        BrowseItem::NavButton { .. } => None,
+    }
+}
+
+fn render_browse_shelf(
+    app: &PineappleApp,
+    prefix: &str,
+    sec_idx: usize,
+    shelf: &BrowseShelf,
+    current_id: Option<&str>,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> AnyElement {
+    let shelf_key = format!("{prefix}_shelf_{sec_idx}");
+    let title_str = shelf.title.clone().unwrap_or_default();
+
+    let header_action: Option<AnyElement> = if let Some(action) = &shelf.action {
+        let target = action.target.clone();
+        Some(
+            pill_btn(
+                SharedString::from(format!("{shelf_key}_action")),
+                None,
+                Some(SharedString::from(action.label.clone())),
+                false,
+                false,
+                p,
+                move |this, _, cx| this.open_browse_target(target.clone(), cx),
+                cx,
+            )
+            .into_any_element(),
+        )
+    } else {
+        let shelf_tracks: Vec<Track> = shelf
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                BrowseItem::Track { track, .. } => Some(track.clone()),
+                _ => None,
+            })
+            .collect();
+        if shelf_tracks.len() >= 2 && !matches!(shelf.layout, ShelfLayout::NavigationGrid) {
+            Some(
+                pill_btn(
+                    SharedString::from(format!("{shelf_key}_play_all")),
+                    None,
+                    Some("Play all".into()),
+                    false,
+                    false,
+                    p,
+                    move |this, _, cx| this.play_track_list(shelf_tracks.clone(), 0, cx),
+                    cx,
+                )
+                .into_any_element(),
+            )
+        } else {
+            None
+        }
+    };
+
+    match shelf.layout {
+        ShelfLayout::NavigationGrid => {
+            let has_icons = shelf.items.iter().any(|i| {
+                matches!(
+                    i,
+                    BrowseItem::NavButton {
+                        icon_type: Some(_),
+                        ..
+                    }
+                )
+            });
+            let mut rows = div().flex().flex_col().gap_2p5();
+            for (row_idx, chunk) in shelf.items.chunks(4).enumerate() {
+                let mut row = div().flex().flex_row().gap_3();
+                for (col_idx, item) in chunk.iter().enumerate() {
+                    if let BrowseItem::NavButton {
+                        label,
+                        accent_rgb,
+                        browse_id,
+                        params,
+                        icon_type,
+                    } = item
+                    {
+                        let i = row_idx * 4 + col_idx;
+                        let target_id = browse_id.clone();
+                        let target_params = params.clone();
+                        if has_icons {
+                            let icon = map_nav_icon(icon_type.as_deref())
+                                .unwrap_or(MaterialIcon::MusicNote);
+                            row = row.child(
+                                div()
+                                    .id(SharedString::from(format!("{shelf_key}_nav_{i}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(92.))
+                                    .p_4()
+                                    .rounded_lg()
+                                    .bg(p.surface)
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_browse_page(
+                                            target_id.clone(),
+                                            target_params.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(material_icon(icon, 24.0, p.text_muted))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(SharedString::from(label.clone())),
+                                    ),
+                            );
+                        } else {
+                            let stripe = rgb(*accent_rgb);
+                            row = row.child(
+                                div()
+                                    .id(SharedString::from(format!("{shelf_key}_nav_{i}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(48.))
+                                    .rounded_md()
+                                    .bg(p.surface)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_browse_page(
+                                            target_id.clone(),
+                                            target_params.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(div().w(px(6.)).h_full().bg(stripe))
+                                    .child(
+                                        div()
+                                            .px_3p5()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(SharedString::from(label.clone())),
+                                    ),
+                            );
+                        }
+                    }
+                }
+                for _ in chunk.len()..4 {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                rows = rows.child(row);
+            }
+            let mut wrap = div().flex().flex_col().gap_4();
+            if !title_str.is_empty() {
+                wrap = wrap.child(shelf_header(
+                    shelf.strapline.as_deref(),
+                    title_str,
+                    header_action,
+                    p,
+                ));
+            }
+            wrap.child(rows).into_any_element()
+        }
+        ShelfLayout::TrackColumns { rows_per_column } => {
+            let rows_per_col = rows_per_column.max(1);
+            let tracks: Vec<(&Track, &str)> = shelf
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    BrowseItem::Track {
+                        track, subtitle, ..
+                    } => Some((track, subtitle.as_str())),
+                    _ => None,
+                })
+                .collect();
+            let cols: Vec<&[(&Track, &str)]> = tracks.chunks(rows_per_col).collect();
+            let visible_cols = 3usize;
+            let total_cols = cols.len();
+            let col_offset = app
+                .shelf_offsets
+                .get(&shelf_key)
+                .copied()
+                .unwrap_or(0)
+                .min(total_cols.saturating_sub(visible_cols));
+            let key_prev = shelf_key.clone();
+            let key_next = shelf_key.clone();
+            let arrows = (total_cols > visible_cols).then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(carousel_arrow_btn(
+                        SharedString::from(format!("shelf_prev_{shelf_key}")),
+                        MaterialIcon::ChevronLeft,
+                        col_offset > 0,
+                        p,
+                        move |this, _, cx| {
+                            this.page_shelf(
+                                key_prev.clone(),
+                                -(visible_cols as isize),
+                                total_cols,
+                                visible_cols,
+                                cx,
+                            )
+                        },
+                        cx,
+                    ))
+                    .child(carousel_arrow_btn(
+                        SharedString::from(format!("shelf_next_{shelf_key}")),
+                        MaterialIcon::ChevronRight,
+                        col_offset + visible_cols < total_cols,
+                        p,
+                        move |this, _, cx| {
+                            this.page_shelf(
+                                key_next.clone(),
+                                visible_cols as isize,
+                                total_cols,
+                                visible_cols,
+                                cx,
+                            )
+                        },
+                        cx,
+                    ))
+                    .into_any_element()
+            });
+            let controls = match (header_action, arrows) {
+                (Some(a), Some(ar)) => Some(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(a)
+                        .child(ar)
+                        .into_any_element(),
+                ),
+                (Some(a), None) => Some(a),
+                (None, Some(ar)) => Some(ar),
+                (None, None) => None,
+            };
+
+            let mut grid = div().flex().flex_row().gap_5();
+            let slice = &cols[col_offset..(col_offset + visible_cols).min(total_cols)];
+            for (c_idx, col) in slice.iter().enumerate() {
+                let mut col_div = div().flex_1().min_w_0().flex().flex_col().gap_1p5();
+                for (r_idx, (track, subtitle)) in col.iter().enumerate() {
+                    let idx = (col_offset + c_idx) * rows_per_col + r_idx;
+                    col_div = col_div.child(render_compact_track_row_custom(
+                        &shelf_key,
+                        idx,
+                        track,
+                        Some(subtitle),
+                        current_id == Some(track.video_id.as_str()),
+                        app.downloading_ids.contains(&track.video_id),
+                        false,
+                        p,
+                        cx,
+                    ));
+                }
+                grid = grid.child(col_div);
+            }
+            for _ in slice.len()..visible_cols {
+                grid = grid.child(div().flex_1().min_w_0());
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(shelf_header(
+                    shelf.strapline.as_deref(),
+                    title_str,
+                    controls,
+                    p,
+                ))
+                .child(grid)
+                .into_any_element()
+        }
+        ShelfLayout::List => {
+            let mut list = div().flex().flex_col().gap_1();
+            for (idx, item) in shelf.items.iter().enumerate() {
+                match item {
+                    BrowseItem::Track {
+                        track, subtitle, ..
+                    } => {
+                        list = list.child(render_compact_track_row_custom(
+                            &shelf_key,
+                            idx,
+                            track,
+                            Some(subtitle.as_str()),
+                            current_id == Some(track.video_id.as_str()),
+                            app.downloading_ids.contains(&track.video_id),
+                            track.duration.is_some(),
+                            p,
+                            cx,
+                        ));
+                    }
+                    other => {
+                        if let Some(card) = render_browse_item_card(&shelf_key, idx, other, p, cx) {
+                            list = list.child(card);
+                        }
+                    }
+                }
+            }
+            let mut wrap = div().flex().flex_col().gap_4();
+            if !title_str.is_empty() {
+                wrap = wrap.child(shelf_header(
+                    shelf.strapline.as_deref(),
+                    title_str,
+                    header_action,
+                    p,
+                ));
+            }
+            wrap.child(list).into_any_element()
+        }
+        ShelfLayout::CardGrid => {
+            let cols = if app.sidebar_collapsed { 6 } else { 5 };
+            let cards: Vec<AnyElement> = shelf
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| render_browse_item_card(&shelf_key, idx, item, p, cx))
+                .collect();
+            let mut rows = div().flex().flex_col().gap_4();
+            let mut iter = cards.into_iter();
+            loop {
+                let batch: Vec<AnyElement> = iter.by_ref().take(cols).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                rows = rows.child(div().flex().flex_row().gap_3().children(batch));
+            }
+            let mut wrap = div().flex().flex_col().gap_4();
+            if !title_str.is_empty() {
+                wrap = wrap.child(shelf_header(
+                    shelf.strapline.as_deref(),
+                    title_str,
+                    header_action,
+                    p,
+                ));
+            }
+            wrap.child(rows).into_any_element()
+        }
+        ShelfLayout::Carousel => {
+            let cards: Vec<AnyElement> = shelf
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| render_browse_item_card(&shelf_key, idx, item, p, cx))
+                .collect();
+            render_carousel_shelf_with_action(
+                app,
+                &shelf_key,
+                shelf.strapline.as_deref(),
+                title_str,
+                header_action,
+                cards,
+                p,
+                cx,
+            )
+            .into_any_element()
+        }
+    }
+}
+
+fn render_browse_chips(
+    prefix: &str,
+    chips: &[pm_core::HomeChip],
+    is_home: bool,
+    browse_id: &str,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Div {
+    let mut chips_row = div().flex().flex_row().flex_wrap().gap_2p5();
+    for (i, chip) in chips.iter().enumerate() {
+        let params = chip.params.clone();
+        let target_browse_id = browse_id.to_owned();
+        chips_row = chips_row.child(chip_pill(
+            SharedString::from(format!("{prefix}_chip_{i}")),
+            chip.label.clone(),
+            chip.is_selected,
+            p,
+            move |this, _, cx| {
+                if is_home {
+                    this.select_home_chip(params.clone(), cx);
+                } else {
+                    this.open_browse_page(target_browse_id.clone(), params.clone(), cx);
+                }
+            },
+            cx,
+        ));
+    }
+    chips_row
+}
+
 fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
     let current_id = app.queue.current_track().map(|t| t.video_id.clone());
 
-    let mut chips_row = div().flex().flex_row().flex_wrap().gap_2p5();
-    if app.home_chips.is_empty() {
+    let chips_row = if app.home_chips.is_empty() {
+        let mut fallback = div().flex().flex_row().flex_wrap().gap_2p5();
         for (i, &topic) in QUICK_SEARCH_TOPICS.iter().enumerate() {
-            chips_row = chips_row.child(chip_pill(
+            fallback = fallback.child(chip_pill(
                 SharedString::from(format!("quick_topic_{i}")),
                 topic,
                 false,
@@ -1507,25 +2039,23 @@ fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl 
                 cx,
             ));
         }
+        fallback
     } else {
-        for (i, chip) in app.home_chips.iter().enumerate() {
-            let params = chip.params.clone();
-            chips_row = chips_row.child(chip_pill(
-                SharedString::from(format!("home_chip_{i}")),
-                chip.label.clone(),
-                chip.is_selected,
-                p,
-                move |this, _, cx| {
-                    this.select_home_chip(params.clone(), cx);
-                },
-                cx,
-            ));
-        }
-    }
+        render_browse_chips("home", &app.home_chips, true, "FEmusic_home", p, cx)
+    };
 
     let mut root = div().flex().flex_col().gap_8().child(chips_row);
 
-    if app.is_loading_feed && app.home_sections.is_empty() {
+    let Some(page) = &app.home_page else {
+        return root.child(
+            div()
+                .text_sm()
+                .text_color(p.text_muted)
+                .child("Loading YouTube Music Home feed..."),
+        );
+    };
+
+    if app.is_loading_feed && page.shelves.is_empty() {
         return root.child(
             div()
                 .text_sm()
@@ -1534,7 +2064,7 @@ fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl 
         );
     }
 
-    if app.home_sections.is_empty() {
+    if page.shelves.is_empty() {
         return root.child(
             div()
                 .p_6()
@@ -1544,268 +2074,150 @@ fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl 
                 .border_color(p.border)
                 .text_sm()
                 .text_color(p.text_muted)
-                .child("Pick a mood chip above, use Search (Ctrl+F), or open Explore for charts and new releases."),
+                .child("No shelves returned by YouTube Music."),
         );
     }
 
-    for (sec_idx, section) in app.home_sections.iter().enumerate() {
-        if !section.tracks.is_empty() {
-            let play_all_tracks = section.tracks.clone();
-            let header_cta = pill_btn(
-                SharedString::from(format!("home_play_all_{sec_idx}")),
+    for (sec_idx, shelf) in page.shelves.iter().enumerate() {
+        root = root.child(render_browse_shelf(
+            app,
+            "home",
+            sec_idx,
+            shelf,
+            current_id.as_deref(),
+            p,
+            cx,
+        ));
+    }
+
+    if page.continuation.is_some() {
+        let label = if app.is_loading_more_home {
+            "Loading more..."
+        } else {
+            "Load more"
+        };
+        root = root.child(
+            div().flex().justify_center().pt_2().child(pill_btn(
+                "home_load_more",
                 None,
-                Some("Play all".into()),
+                Some(label.into()),
                 false,
                 false,
                 p,
-                move |this, _, cx| this.play_track_list(play_all_tracks.clone(), 0, cx),
+                |this, _, cx| {
+                    this.load_more_home();
+                    cx.notify();
+                },
                 cx,
-            )
-            .into_any_element();
-
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(shelf_header(
-                        Some("Start radio based on a song"),
-                        section.title.clone(),
-                        Some(header_cta),
-                        p,
-                    ))
-                    .child(render_track_grid(
-                        &format!("home_{sec_idx}"),
-                        &section.tracks,
-                        current_id.as_deref(),
-                        app,
-                        p,
-                        cx,
-                    )),
-            );
-        }
-
-        if !section.albums.is_empty() || !section.playlists.is_empty() {
-            let mut cards: Vec<AnyElement> = Vec::new();
-            for (i, alb) in section.albums.iter().enumerate() {
-                cards.push(render_album_shelf_card(&format!("home_{sec_idx}"), i, alb, p, cx));
-            }
-            for (i, pl) in section.playlists.iter().enumerate() {
-                cards.push(render_playlist_shelf_card(&format!("home_{sec_idx}"), i, pl, p, cx));
-            }
-            root = root.child(render_carousel_shelf(
-                app,
-                &format!("home_shelf_{sec_idx}"),
-                None,
-                section.title.clone(),
-                cards,
-                p,
-                cx,
-            ));
-        }
+            )),
+        );
     }
 
     root
-}
-
-fn render_explore_shortcut(
-    id: impl Into<ElementId>,
-    icon: MaterialIcon,
-    label: impl Into<SharedString>,
-    p: ThemePalette,
-    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
-    cx: &mut Context<PineappleApp>,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_1()
-        .h(px(96.))
-        .p_4()
-        .rounded_lg()
-        .bg(p.surface)
-        .flex()
-        .flex_col()
-        .justify_between()
-        .cursor(CursorStyle::PointingHand)
-        .hover(move |s| s.bg(p.surface_hover))
-        .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .child(material_icon(icon, 24.0, p.text_muted))
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(p.text)
-                .child(label.into()),
-        )
 }
 
 fn render_explore_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
     let p = app.palette;
     let current_id = app.queue.current_track().map(|t| t.video_id.clone());
 
-    let Some(explore) = &app.explore_data else {
+    let Some(page) = &app.explore_page else {
         return div()
             .text_sm()
             .text_color(p.text_muted)
-            .child("Loading Explore charts and new releases...");
+            .child("Loading YouTube Music Explore...");
     };
 
-    let play_top_songs = explore.top_songs.clone();
-    let shortcuts = div()
-        .flex()
-        .flex_row()
-        .gap_4()
-        .child(render_explore_shortcut(
-            "exp_sc_new",
-            MaterialIcon::NewReleases,
-            "New releases",
+    let mut root = div().flex().flex_col().gap_8();
+    if !page.chips.is_empty() {
+        root = root.child(render_browse_chips(
+            "explore",
+            &page.chips,
+            false,
+            &page.browse_id,
             p,
-            |this, _, cx| {
-                this.search_input
-                    .update(cx, |input, cx| input.set_text("New music releases", cx));
-                this.submit_search("New music releases".to_owned(), cx);
-            },
-            cx,
-        ))
-        .child(render_explore_shortcut(
-            "exp_sc_charts",
-            MaterialIcon::TrendingUp,
-            "Charts",
-            p,
-            move |this, _, cx| {
-                if !play_top_songs.is_empty() {
-                    this.play_track_list(play_top_songs.clone(), 0, cx);
-                }
-            },
-            cx,
-        ))
-        .child(render_explore_shortcut(
-            "exp_sc_moods",
-            MaterialIcon::Mood,
-            "Moods & genres",
-            p,
-            |this, _, cx| {
-                this.search_input
-                    .update(cx, |input, cx| input.set_text("Chill hits", cx));
-                this.submit_search("Chill hits".to_owned(), cx);
-            },
-            cx,
-        ))
-        .child(render_explore_shortcut(
-            "exp_sc_offline",
-            MaterialIcon::LibraryMusic,
-            "Offline cache",
-            p,
-            |this, _, cx| this.select_nav_tab(NavTab::Downloads, cx),
             cx,
         ));
-
-    let mut root = div().flex().flex_col().gap_8().child(shortcuts);
-
-    if !explore.new_releases.is_empty() {
-        let cards: Vec<AnyElement> = explore
-            .new_releases
-            .iter()
-            .enumerate()
-            .map(|(i, alb)| render_album_shelf_card("explore", i, alb, p, cx))
-            .collect();
-        root = root.child(render_carousel_shelf(
+    }
+    for (sec_idx, shelf) in page.shelves.iter().enumerate() {
+        root = root.child(render_browse_shelf(
             app,
-            "explore_new_releases",
-            None,
-            "New albums & singles",
-            cards,
+            "explore",
+            sec_idx,
+            shelf,
+            current_id.as_deref(),
             p,
             cx,
         ));
     }
+    root
+}
 
-    if !explore.top_songs.is_empty() {
-        let top_songs = explore.top_songs.clone();
-        let play_all = pill_btn(
-            "explore_play_all",
-            None,
-            Some("Play all".into()),
+fn render_browse_detail_page(
+    app: &PineappleApp,
+    page: &BrowsePage,
+    cx: &mut Context<PineappleApp>,
+) -> Div {
+    let p = app.palette;
+    let current_id = app.queue.current_track().map(|t| t.video_id.clone());
+    let mut root = div()
+        .flex()
+        .flex_col()
+        .gap_8()
+        .child(
+            div().flex().flex_row().items_center().gap_3().child(pill_btn(
+                "detail_back",
+                Some(MaterialIcon::Back),
+                Some("Back".into()),
+                false,
+                false,
+                p,
+                |this, _, cx| this.close_detail(cx),
+                cx,
+            )),
+        );
+    if let Some(title) = &page.title {
+        root = root.child(section_heading(title.clone(), p));
+    }
+    if !page.chips.is_empty() {
+        root = root.child(render_browse_chips(
+            "detail_browse",
+            &page.chips,
             false,
-            false,
+            &page.browse_id,
             p,
-            move |this, _, cx| this.play_track_list(top_songs.clone(), 0, cx),
             cx,
-        )
-        .into_any_element();
-
+        ));
+    }
+    for (sec_idx, shelf) in page.shelves.iter().enumerate() {
+        root = root.child(render_browse_shelf(
+            app,
+            "detail_browse",
+            sec_idx,
+            shelf,
+            current_id.as_deref(),
+            p,
+            cx,
+        ));
+    }
+    if page.continuation.is_some() {
+        let label = if app.is_loading_more_detail {
+            "Loading more..."
+        } else {
+            "Load more"
+        };
         root = root.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(shelf_header(None, "Top songs", Some(play_all), p))
-                .child(render_track_grid(
-                    "explore",
-                    &explore.top_songs,
-                    current_id.as_deref(),
-                    app,
-                    p,
-                    cx,
-                )),
+            div().flex().justify_center().pt_2().child(pill_btn(
+                "detail_load_more",
+                None,
+                Some(label.into()),
+                false,
+                false,
+                p,
+                |this, _, cx| this.load_more_detail_browse(cx),
+                cx,
+            )),
         );
     }
-
-    if !explore.moods_and_genres.is_empty() {
-        let mut mood_rows = div().flex().flex_col().gap_2p5();
-        for (row_idx, chunk) in explore.moods_and_genres.chunks(4).enumerate() {
-            let mut row = div().flex().flex_row().gap_3();
-            for (col_idx, mood) in chunk.iter().enumerate() {
-                let i = row_idx * 4 + col_idx;
-                let query = mood.clone();
-                let stripe = rgb(MOOD_ACCENTS[i % MOOD_ACCENTS.len()]);
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("mood_{i}")))
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(48.))
-                        .rounded_md()
-                        .bg(p.surface)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(move |s| s.bg(p.surface_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.search_input
-                                .update(cx, |input, cx| input.set_text(query.clone(), cx));
-                            this.submit_search(query.clone(), cx);
-                        }))
-                        .child(div().w(px(6.)).h_full().bg(stripe))
-                        .child(
-                            div()
-                                .px_3p5()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.text)
-                                .truncate()
-                                .child(SharedString::from(mood.clone())),
-                        ),
-                );
-            }
-            for _ in chunk.len()..4 {
-                row = row.child(div().flex_1().min_w_0());
-            }
-            mood_rows = mood_rows.child(row);
-        }
-
-        root = root.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(shelf_header(None, "Moods & genres", None, p))
-                .child(mood_rows),
-        );
-    }
-
     root
 }
 
@@ -1975,11 +2387,14 @@ fn render_detail_page(
     app: &PineappleApp,
     detail: &DetailPage,
     cx: &mut Context<PineappleApp>,
-) -> impl IntoElement {
+) -> AnyElement {
     let p = app.palette;
     let current_id = app.queue.current_track().map(|t| t.video_id.clone());
 
     let (kind_label, title, subtitle, thumb, tracks) = match detail {
+        DetailPage::Browse(page) => {
+            return render_browse_detail_page(app, page, cx).into_any_element();
+        }
         DetailPage::Album(a) => (
             "Album",
             a.summary.title.clone(),
@@ -2102,6 +2517,7 @@ fn render_detail_page(
                 ),
         )
         .child(track_list)
+        .into_any_element()
 }
 
 fn render_queue_items_list(app: &PineappleApp, p: ThemePalette, cx: &mut Context<PineappleApp>) -> Div {

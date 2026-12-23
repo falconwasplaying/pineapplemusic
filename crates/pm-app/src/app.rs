@@ -12,11 +12,12 @@ use gpui::{
 };
 use pm_audio::{AudioEngine, AudioEvent};
 use pm_core::{
-    AppConfig, HomeChip, HomeSection, Lyrics, PlaybackSnapshot, PlaybackStatus, PluginCommand,
-    PluginEvent, PluginHost, PluginMetadata, QueueState, SearchResults, Track,
+    AppConfig, BrowsePage, BrowseTarget, HomeChip, Lyrics, PlaybackSnapshot, PlaybackStatus,
+    PluginCommand, PluginEvent, PluginHost, PluginMetadata, QueueState, SearchResults, Thumbnail,
+    Track,
 };
 use pm_plugins::{LyricsPlugin, download_track, find_downloaded_track, list_downloaded_files};
-use pm_ytm::{DeviceAndUserCode, ExploreData, OAuth2ClientID, YtmClient};
+use pm_ytm::{DeviceAndUserCode, OAuth2ClientID, YtmClient};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -213,11 +214,13 @@ pub struct PineappleApp {
     window_bounds_ready_at: Instant,
     pub(crate) last_maximized: bool,
 
-    pub(crate) home_sections: Vec<HomeSection>,
+    pub(crate) home_page: Option<BrowsePage>,
     pub(crate) home_chips: Vec<HomeChip>,
     pub(crate) home_background_url: Option<String>,
     pub(crate) blurred_cover_bg: Option<(String, Arc<RenderImage>)>,
-    pub(crate) explore_data: Option<ExploreData>,
+    pub(crate) explore_page: Option<BrowsePage>,
+    pub(crate) is_loading_more_home: bool,
+    pub(crate) is_loading_more_detail: bool,
     pub(crate) search_results: Option<SearchResults>,
     pub(crate) downloads: Vec<PathBuf>,
     pub(crate) plugins_state: Vec<(PluginMetadata, bool)>,
@@ -337,11 +340,13 @@ impl PineappleApp {
             config_dirty_since: None,
             window_bounds_ready_at: Instant::now() + Duration::from_millis(600),
             last_maximized,
-            home_sections: Vec::new(),
+            home_page: None,
             home_chips: Vec::new(),
             home_background_url: None,
             blurred_cover_bg: None,
-            explore_data: None,
+            explore_page: None,
+            is_loading_more_home: false,
+            is_loading_more_detail: false,
             search_results: None,
             downloads,
             plugins_state,
@@ -542,23 +547,50 @@ impl PineappleApp {
                 self.ytm_connecting = false;
                 self.status_banner = Some(format!("InnerTube offline: {err}"));
             }
-            BackendMsg::HomeLoaded(Ok(feed)) => {
+            BackendMsg::HomePageLoaded { page: Ok(feed), append } => {
                 self.is_loading_feed = false;
-                self.home_sections = feed.sections;
-                self.home_chips = feed.chips;
-                self.home_background_url = feed.background_url;
-                self.shelf_offsets.retain(|k, _| !k.starts_with("home_"));
+                self.is_loading_more_home = false;
+                if append {
+                    if let Some(existing) = &mut self.home_page {
+                        existing.shelves.extend(feed.shelves);
+                        existing.continuation = feed.continuation;
+                    } else {
+                        self.home_chips = feed.chips.clone();
+                        self.home_background_url = feed.background_url.clone();
+                        self.home_page = Some(feed);
+                    }
+                } else {
+                    self.home_chips = feed.chips.clone();
+                    self.home_background_url = feed.background_url.clone();
+                    self.home_page = Some(feed);
+                    self.shelf_offsets.retain(|k, _| !k.starts_with("home_"));
+                }
             }
-            BackendMsg::HomeLoaded(Err(err)) => {
+            BackendMsg::HomePageLoaded { page: Err(err), append } => {
                 self.is_loading_feed = false;
-                warn!(%err, "home feed load failed");
-                self.status_banner = Some(format!("Home feed unavailable: {err}"));
+                self.is_loading_more_home = false;
+                warn!(%err, append, "home feed load failed");
+                if !append {
+                    self.status_banner = Some(format!("Home feed unavailable: {err}"));
+                }
             }
-            BackendMsg::ExploreLoaded(Ok(data)) => {
-                self.explore_data = Some(data);
+            BackendMsg::ExplorePageLoaded(Ok(page)) => {
+                self.explore_page = Some(page);
+                self.shelf_offsets.retain(|k, _| !k.starts_with("explore_"));
             }
-            BackendMsg::ExploreLoaded(Err(err)) => {
+            BackendMsg::ExplorePageLoaded(Err(err)) => {
                 warn!(%err, "explore feed load failed");
+            }
+            BackendMsg::WatchPlaylistLoaded(Ok(tracks)) => {
+                if tracks.is_empty() {
+                    self.status_banner = Some("No playable tracks returned for that mix".to_owned());
+                } else {
+                    let cloned = self.queue.replace_all(tracks, 0).cloned();
+                    self.start_current_queue_track(cloned, cx);
+                }
+            }
+            BackendMsg::WatchPlaylistLoaded(Err(err)) => {
+                self.status_banner = Some(format!("Failed to load mix: {err}"));
             }
             BackendMsg::SearchLoaded(Ok(results)) => {
                 self.is_searching = false;
@@ -572,7 +604,21 @@ impl PineappleApp {
             }
             BackendMsg::DetailLoaded(Ok(detail)) => {
                 self.is_loading_feed = false;
+                self.is_loading_more_detail = false;
                 self.menu_open = false;
+                let append_browse = match (&mut self.detail_page, &detail) {
+                    (Some(DetailPage::Browse(existing)), DetailPage::Browse(next))
+                        if existing.browse_id == next.browse_id && existing.continuation.is_some() && next.title.is_none() =>
+                    {
+                        existing.shelves.extend(next.shelves.clone());
+                        existing.continuation = next.continuation.clone();
+                        true
+                    }
+                    _ => false,
+                };
+                if append_browse {
+                    return;
+                }
                 self.reset_main_scroll();
                 let blur_url = match &detail {
                     DetailPage::Album(album) => album
@@ -583,6 +629,7 @@ impl PineappleApp {
                         .background_url
                         .clone()
                         .or_else(|| playlist.summary.thumbnails.first().map(|t| t.url.clone())),
+                    DetailPage::Browse(page) => page.background_url.clone(),
                     DetailPage::Artist(_) => None,
                 };
                 if let Some(url) = blur_url {
@@ -596,6 +643,7 @@ impl PineappleApp {
             }
             BackendMsg::DetailLoaded(Err(err)) => {
                 self.is_loading_feed = false;
+                self.is_loading_more_detail = false;
                 self.status_banner = Some(format!("Failed to load details: {err}"));
             }
             BackendMsg::RadioLoaded(Ok(tracks)) => {
@@ -790,13 +838,41 @@ impl PineappleApp {
             return;
         };
         self.is_loading_feed = true;
+        self.is_loading_more_home = false;
         let tx = self.backend_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .home_feed(params.as_deref())
+                .browse_page("FEmusic_home", params.as_deref())
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::HomeLoaded(res));
+            let _ = tx.send(BackendMsg::HomePageLoaded {
+                page: res,
+                append: false,
+            });
+        });
+    }
+
+    pub(crate) fn load_more_home(&mut self) {
+        if self.is_loading_more_home {
+            return;
+        }
+        let (Some(client), Some(token)) = (
+            self.ytm.clone(),
+            self.home_page.as_ref().and_then(|p| p.continuation.clone()),
+        ) else {
+            return;
+        };
+        self.is_loading_more_home = true;
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .browse_continuation("FEmusic_home", &token)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::HomePageLoaded {
+                page: res,
+                append: true,
+            });
         });
     }
 
@@ -867,9 +943,161 @@ impl PineappleApp {
         };
         let tx = self.backend_tx.clone();
         self.runtime.spawn(async move {
-            let res = client.explore().await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::ExploreLoaded(res));
+            let res = client
+                .browse_page("FEmusic_explore", None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::ExplorePageLoaded(res));
         });
+    }
+
+    pub(crate) fn open_browse_page(
+        &mut self,
+        browse_id: String,
+        params: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.ytm.clone() else {
+            return;
+        };
+        self.is_loading_feed = true;
+        self.is_loading_more_detail = false;
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .browse_page(&browse_id, params.as_deref())
+                .await
+                .map(DetailPage::Browse)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::DetailLoaded(res));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn load_more_detail_browse(&mut self, cx: &mut Context<Self>) {
+        if self.is_loading_more_detail {
+            return;
+        }
+        let (Some(client), Some((browse_id, token))) = (
+            self.ytm.clone(),
+            match &self.detail_page {
+                Some(DetailPage::Browse(page)) => page
+                    .continuation
+                    .as_ref()
+                    .map(|t| (page.browse_id.clone(), t.clone())),
+                _ => None,
+            },
+        ) else {
+            return;
+        };
+        self.is_loading_more_detail = true;
+        let tx = self.backend_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .browse_continuation(&browse_id, &token)
+                .await
+                .map(DetailPage::Browse)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BackendMsg::DetailLoaded(res));
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_browse_target(&mut self, target: BrowseTarget, cx: &mut Context<Self>) {
+        match target {
+            BrowseTarget::Album { browse_id } => self.open_album(browse_id, cx),
+            BrowseTarget::Artist { browse_id } => self.open_artist(browse_id, cx),
+            BrowseTarget::Playlist { browse_id } => self.open_playlist(browse_id, cx),
+            BrowseTarget::Page { browse_id, params } => self.open_browse_page(browse_id, params, cx),
+            BrowseTarget::WatchPlaylist {
+                playlist_id,
+                params,
+            } => {
+                let Some(client) = self.ytm.clone() else {
+                    return;
+                };
+                self.status_banner = Some("Loading mix...".to_owned());
+                let tx = self.backend_tx.clone();
+                self.runtime.spawn(async move {
+                    let res = client
+                        .watch_playlist_tracks(&playlist_id, params.as_deref())
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BackendMsg::WatchPlaylistLoaded(res));
+                });
+                cx.notify();
+            }
+            BrowseTarget::Video { video_id, .. } => {
+                self.play_track_now(
+                    Track {
+                        video_id,
+                        title: "Loading track...".to_owned(),
+                        artists: Vec::new(),
+                        album: None,
+                        duration: None,
+                        thumbnails: Vec::new(),
+                        is_explicit: false,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn play_browse_card(
+        &mut self,
+        video_id: String,
+        title: String,
+        subtitle: String,
+        thumbnails: Vec<Thumbnail>,
+        cx: &mut Context<Self>,
+    ) {
+        let artists = subtitle
+            .split('•')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| {
+                vec![pm_core::ArtistRef {
+                    id: None,
+                    name: name.to_owned(),
+                }]
+            })
+            .unwrap_or_default();
+        self.play_track_now(
+            Track {
+                video_id,
+                title,
+                artists,
+                album: None,
+                duration: None,
+                thumbnails,
+                is_explicit: false,
+            },
+            cx,
+        );
+    }
+
+    fn maybe_load_more_home(&mut self) {
+        if self.now_playing_open
+            || self.detail_page.is_some()
+            || self.nav_tab != NavTab::Home
+            || self.is_loading_more_home
+        {
+            return;
+        }
+        let has_more = self
+            .home_page
+            .as_ref()
+            .is_some_and(|p| p.continuation.is_some());
+        if !has_more {
+            return;
+        }
+        let max_y = f32::from(self.main_scroll.handle.max_offset().y).max(0.0);
+        let offset_y = f32::from(self.main_scroll.handle.offset().y);
+        if max_y > 0.0 && (-offset_y) + 420.0 >= max_y {
+            self.load_more_home();
+        }
     }
 
     pub(crate) fn submit_search(&mut self, query: String, cx: &mut Context<Self>) {
@@ -1343,6 +1571,7 @@ impl PineappleApp {
         };
         if pane == ScrollPane::Main {
             self.update_header_scrolled_flag();
+            self.maybe_load_more_home();
         }
         if keep_going {
             self.schedule_scroll_frame(pane, window, cx);
@@ -1380,6 +1609,7 @@ impl PineappleApp {
     }
 
     pub(crate) fn sync_header_scrolled(&mut self, cx: &mut Context<Self>) {
+        self.maybe_load_more_home();
         if self.update_header_scrolled_flag() {
             cx.notify();
         }

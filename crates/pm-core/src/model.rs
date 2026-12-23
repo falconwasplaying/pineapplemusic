@@ -147,6 +147,100 @@ pub struct HomeFeed {
     pub background_url: Option<String>,
 }
 
+/// Target destination attached to an item or shelf action button on a YouTube Music browse page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowseTarget {
+    Video {
+        video_id: String,
+        playlist_id: Option<String>,
+    },
+    Album {
+        browse_id: String,
+    },
+    Artist {
+        browse_id: String,
+    },
+    Playlist {
+        browse_id: String,
+    },
+    Page {
+        browse_id: String,
+        params: Option<String>,
+    },
+    WatchPlaylist {
+        playlist_id: String,
+        params: Option<String>,
+    },
+}
+
+/// Header action button returned by YouTube Music (e.g. `"More"` or `"Play all"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseAction {
+    pub label: String,
+    pub target: BrowseTarget,
+}
+
+/// Shelf layout matching the raw YouTube Music renderer type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShelfLayout {
+    #[default]
+    Carousel,
+    TrackColumns {
+        rows_per_column: usize,
+    },
+    List,
+    NavigationGrid,
+    CardGrid,
+}
+
+/// Lossless item inside a [`BrowseShelf`], preserving exact server titles, subtitles, and order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowseItem {
+    Track {
+        track: Track,
+        subtitle: String,
+        is_video: bool,
+        playlist_id: Option<String>,
+    },
+    Card {
+        title: String,
+        subtitle: String,
+        target: BrowseTarget,
+        thumbnails: Vec<Thumbnail>,
+        is_artist: bool,
+        is_video: bool,
+    },
+    NavButton {
+        label: String,
+        accent_rgb: u32,
+        browse_id: String,
+        params: Option<String>,
+        icon_type: Option<String>,
+    },
+}
+
+/// Exact shelf returned by YouTube Music `WEB_REMIX` `/browse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseShelf {
+    pub title: Option<String>,
+    pub strapline: Option<String>,
+    pub layout: ShelfLayout,
+    pub items: Vec<BrowseItem>,
+    pub action: Option<BrowseAction>,
+}
+
+/// Exact ordered browse page returned by YouTube Music (`FEmusic_home`, `FEmusic_explore`, charts,
+/// new releases, moods & genres, and shelf `"More"` pages).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowsePage {
+    pub browse_id: String,
+    pub title: Option<String>,
+    pub chips: Vec<HomeChip>,
+    pub background_url: Option<String>,
+    pub shelves: Vec<BrowseShelf>,
+    pub continuation: Option<String>,
+}
+
 /// Single line of timed or plain lyrics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {

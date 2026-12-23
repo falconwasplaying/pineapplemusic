@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use crate::icons::MaterialIcon;
 use gpui::RenderImage;
-use pm_core::{HomeFeed, SearchResults, Track};
+use pm_core::{BrowsePage, SearchResults, Track};
 use pm_ytm::{
-    AlbumDetail, ArtistDetail, DeviceAndUserCode, ExploreData, OAuth2ClientID, OAuth2Tokens,
-    PendingStreamBody, PlaylistDetail, YtmClient,
+    AlbumDetail, ArtistDetail, DeviceAndUserCode, OAuth2ClientID, OAuth2Tokens, PendingStreamBody,
+    PlaylistDetail, YtmClient,
 };
 
 /// Primary sidebar navigation tabs.
@@ -109,6 +109,7 @@ pub enum DetailPage {
     Album(AlbumDetail),
     Artist(ArtistDetail),
     Playlist(PlaylistDetail),
+    Browse(BrowsePage),
 }
 
 /// Curated 10-band equalizer presets (`31 Hz .. 16 kHz`).
@@ -144,8 +145,12 @@ pub const EQ_PRESETS: &[EqPreset] = &[
 /// Messages sent from Tokio background tasks back to the GPUI view loop.
 pub enum BackendMsg {
     YtmReady(Result<YtmClient, String>),
-    HomeLoaded(Result<HomeFeed, String>),
-    ExploreLoaded(Result<ExploreData, String>),
+    HomePageLoaded {
+        page: Result<BrowsePage, String>,
+        append: bool,
+    },
+    ExplorePageLoaded(Result<BrowsePage, String>),
+    WatchPlaylistLoaded(Result<Vec<Track>, String>),
     SearchLoaded(Result<SearchResults, String>),
     DetailLoaded(Result<DetailPage, String>),
     BlurredBackgroundReady {

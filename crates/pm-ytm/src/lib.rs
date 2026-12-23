@@ -1,5 +1,6 @@
 //! Async YouTube Music InnerTube backend for `pineapplemusic`.
 
+pub mod browse;
 pub mod convert;
 
 use std::collections::HashSet;
@@ -17,7 +18,7 @@ use innertube_rs::{
     SessionOptions,
 };
 use pm_core::{
-    AlbumSummary, ArtistSummary, AudioQuality, HomeChip, HomeFeed, HomeSection, Lyrics,
+    AlbumSummary, ArtistSummary, AudioQuality, BrowsePage, HomeChip, HomeFeed, HomeSection, Lyrics,
     PlaylistSummary, SearchResults, Track,
 };
 use serde_json::{Value, json};
@@ -209,6 +210,63 @@ impl YtmClient {
             .post_innertube_client("YTMUSIC", "/browse", payload)
             .await?;
         Ok(resp.json::<Value>().await.map_err(innertube_rs::InnertubeError::Network)?)
+    }
+
+    /// Fetches any YouTube Music `WEB_REMIX` browse page (`FEmusic_home`, `FEmusic_explore`,
+    /// `FEmusic_new_releases`, `FEmusic_charts`, `FEmusic_moods_and_genres`, category/mood pages,
+    /// and shelf `"More"` destinations) preserving exact server shelves, order, and verbatim text.
+    pub async fn browse_page(
+        &self,
+        browse_id: &str,
+        params: Option<&str>,
+    ) -> Result<BrowsePage, YtmError> {
+        let raw = self.post_browse(browse_id, params).await?;
+        Ok(browse::parse_browse_page(browse_id, &raw))
+    }
+
+    /// Fetches the next continuation page for a YouTube Music `WEB_REMIX` browse feed.
+    pub async fn browse_continuation(
+        &self,
+        browse_id: &str,
+        continuation: &str,
+    ) -> Result<BrowsePage, YtmError> {
+        let resp = self
+            .inner
+            .session
+            .post_innertube_client_continuation("YTMUSIC", "/browse", json!({}), Some(continuation))
+            .await?;
+        let raw = resp
+            .json::<Value>()
+            .await
+            .map_err(innertube_rs::InnertubeError::Network)?;
+        Ok(browse::parse_browse_page(browse_id, &raw))
+    }
+
+    /// Fetches tracks for a `watchPlaylistEndpoint` (Quick Mixes, auto-radios, and `"Play all"` buttons).
+    pub async fn watch_playlist_tracks(
+        &self,
+        playlist_id: &str,
+        params: Option<&str>,
+    ) -> Result<Vec<Track>, YtmError> {
+        let mut payload = json!({
+            "playlistId": playlist_id,
+            "isAudioOnly": true,
+        });
+        if let Some(p) = params
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("params".to_owned(), json!(p));
+        }
+        let resp = self
+            .inner
+            .session
+            .post_innertube_client("YTMUSIC", "/next", payload)
+            .await?;
+        let raw = resp
+            .json::<Value>()
+            .await
+            .map_err(innertube_rs::InnertubeError::Network)?;
+        Ok(browse::parse_watch_playlist_tracks(&raw))
     }
 
     /// Fetches personalized or anonymous YouTube Music Home shelves (`FEmusic_home`), mood chips,
