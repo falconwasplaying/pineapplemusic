@@ -1436,6 +1436,16 @@ fn render_ambient_backdrop(app: &PineappleApp, vh: f32, p: ThemePalette) -> Opti
                     p,
                 ));
             }
+            DetailPage::Browse(page) => {
+                let url = page.background_url.as_deref()?;
+                return Some(render_ambient_layer(
+                    format!("ambient_browse:{url}"),
+                    url.to_owned(),
+                    bg_h,
+                    home_scrim_h,
+                    p,
+                ));
+            }
         }
     }
 
