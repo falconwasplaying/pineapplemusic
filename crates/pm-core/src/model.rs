@@ -185,6 +185,9 @@ pub struct BrowseAction {
 pub enum ShelfLayout {
     #[default]
     Carousel,
+    SpeedDial {
+        rows_per_page: usize,
+    },
     TrackColumns {
         rows_per_column: usize,
     },
@@ -209,6 +212,10 @@ pub enum BrowseItem {
         thumbnails: Vec<Thumbnail>,
         is_artist: bool,
         is_video: bool,
+        #[serde(default)]
+        is_explicit: bool,
+        #[serde(default)]
+        show_chevron: bool,
     },
     NavButton {
         label: String,
@@ -224,6 +231,8 @@ pub enum BrowseItem {
 pub struct BrowseShelf {
     pub title: Option<String>,
     pub strapline: Option<String>,
+    #[serde(default)]
+    pub strapline_thumbnail: Option<String>,
     pub layout: ShelfLayout,
     pub items: Vec<BrowseItem>,
     pub action: Option<BrowseAction>,

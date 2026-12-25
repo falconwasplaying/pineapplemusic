@@ -18,6 +18,10 @@ fn join_runs(val: Option<&Value>) -> Option<String> {
         let trimmed = simple.trim();
         return (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
+    if let Some(content) = val.get("content").and_then(Value::as_str) {
+        let trimmed = content.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
     if let Some(runs) = val.get("runs").and_then(Value::as_array) {
         let mut out = String::new();
         for run in runs {
@@ -120,7 +124,8 @@ fn is_video_music_type(music_video_type: Option<&str>) -> bool {
 }
 
 fn extract_browse_target(nav: Option<&Value>) -> Option<BrowseTarget> {
-    let nav = nav?;
+    let raw_nav = nav?;
+    let nav = raw_nav.get("innertubeCommand").unwrap_or(raw_nav);
     if let Some(watch) = nav.get("watchEndpoint") {
         let video_id = watch.get("videoId").and_then(Value::as_str)?;
         if is_playable_video_id(video_id) {
@@ -191,27 +196,168 @@ fn extract_browse_target(nav: Option<&Value>) -> Option<BrowseTarget> {
     None
 }
 
-fn parse_action_button(header: Option<&Value>) -> Option<BrowseAction> {
-    let btn = header?
-        .pointer("/moreContentButton/buttonRenderer")
-        .or_else(|| header?.pointer("/playAllButton/buttonRenderer"))
-        .or_else(|| header?.pointer("/button/buttonRenderer"))?;
-    let label = join_runs(btn.get("text"))?;
-    let target = extract_browse_target(
-        btn.get("navigationEndpoint")
-            .or_else(|| btn.get("command")),
-    )?;
+fn parse_button_view_model(btn: &Value) -> Option<BrowseAction> {
+    let label = join_runs(btn.get("title"))
+        .or_else(|| {
+            btn.get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| join_runs(btn.get("text")))
+        .or_else(|| {
+            btn.get("accessibilityText")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })?;
+    let nav = btn
+        .pointer("/onTap/innertubeCommand")
+        .or_else(|| btn.get("onTap"))
+        .or_else(|| btn.get("navigationEndpoint"))
+        .or_else(|| btn.get("command"));
+    let target = extract_browse_target(nav)?;
     Some(BrowseAction { label, target })
+}
+
+fn parse_view_model_action(header: &Value) -> Option<BrowseAction> {
+    for key in ["trailingButtons", "trailingActions", "trailingAccessory"] {
+        let Some(node) = header.get(key) else {
+            continue;
+        };
+        if let Some(list) = node.as_array() {
+            for entry in list {
+                if let Some(btn) = entry.get("buttonViewModel")
+                    && let Some(action) = parse_button_view_model(btn)
+                {
+                    return Some(action);
+                }
+                if let Some(btn) = entry.get("buttonRenderer")
+                    && let Some(label) = join_runs(btn.get("text"))
+                    && let Some(target) = extract_browse_target(
+                        btn.get("navigationEndpoint")
+                            .or_else(|| btn.get("command")),
+                    )
+                {
+                    return Some(BrowseAction { label, target });
+                }
+            }
+        } else if let Some(btn) = node.get("buttonViewModel")
+            && let Some(action) = parse_button_view_model(btn)
+        {
+            return Some(action);
+        }
+    }
+    if let Some(btn) = header
+        .pointer("/actionButton/buttonViewModel")
+        .or_else(|| header.pointer("/moreButton/buttonViewModel"))
+        && let Some(action) = parse_button_view_model(btn)
+    {
+        return Some(action);
+    }
+    None
+}
+
+fn parse_action_button(header: Option<&Value>) -> Option<BrowseAction> {
+    let header = header?;
+    if let Some(btn) = header
+        .pointer("/moreContentButton/buttonRenderer")
+        .or_else(|| header.pointer("/playAllButton/buttonRenderer"))
+        .or_else(|| header.pointer("/button/buttonRenderer"))
+        && let Some(label) = join_runs(btn.get("text"))
+        && let Some(target) = extract_browse_target(
+            btn.get("navigationEndpoint")
+                .or_else(|| btn.get("command")),
+        )
+    {
+        return Some(BrowseAction { label, target });
+    }
+    parse_view_model_action(header)
+}
+
+fn extract_header_thumbnail(header: Option<&Value>) -> Option<String> {
+    let header = header?;
+    let thumbs = extract_thumbnails(
+        header
+            .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+            .or_else(|| header.pointer("/thumbnail/thumbnailViewModel/image/sources"))
+            .or_else(|| header.pointer("/leadingAccessory/avatarViewModel/image/sources"))
+            .or_else(|| header.pointer("/leadingAccessory/image/sources"))
+            .or_else(|| header.pointer("/avatar/image/sources")),
+    );
+    thumbs.into_iter().next().map(|t| t.url)
+}
+
+fn is_collection_target(target: &BrowseTarget) -> bool {
+    matches!(
+        target,
+        BrowseTarget::Album { .. }
+            | BrowseTarget::Playlist { .. }
+            | BrowseTarget::WatchPlaylist { .. }
+    )
 }
 
 fn is_explicit_badges(val: Option<&Value>) -> bool {
     val.and_then(Value::as_array).is_some_and(|badges| {
         badges.iter().any(|b| {
-            b.pointer("/musicInlineBadgeRenderer/icon/iconType")
+            let icon_type = b
+                .pointer("/musicInlineBadgeRenderer/icon/iconType")
+                .or_else(|| b.pointer("/metadataBadgeRenderer/icon/iconType"))
+                .or_else(|| b.pointer("/badgeViewModel/icon/sources/0/clientResource/imageName"))
+                .or_else(|| b.pointer("/thumbnailBadgeViewModel/icon/sources/0/clientResource/imageName"))
                 .and_then(Value::as_str)
-                == Some("MUSIC_EXPLICIT_BADGE")
+                .unwrap_or("");
+            let style = b
+                .pointer("/metadataBadgeRenderer/style")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            icon_type.contains("EXPLICIT") || style.contains("EXPLICIT")
         })
     })
+}
+
+fn lockup_has_explicit_badge(item: &Value) -> bool {
+    if is_explicit_badges(item.pointer("/metadata/lockupMetadataViewModel/badges"))
+        || is_explicit_badges(item.get("badges"))
+    {
+        return true;
+    }
+    // Check image overlays (thumbnailBadgeViewModel / badgeViewModel).
+    if let Some(overlays) = item
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .or_else(|| {
+            item.pointer(
+                "/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/overlays",
+            )
+        })
+        .and_then(Value::as_array)
+    {
+        for ov in overlays {
+            if is_explicit_badges(ov.pointer("/thumbnailBottomOverlayViewModel/badges"))
+                || is_explicit_badges(ov.pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges"))
+            {
+                return true;
+            }
+        }
+    }
+    // Check inline metadata attachment runs / icon names.
+    if let Some(runs) = item
+        .pointer("/metadata/lockupMetadataViewModel/title/attachmentRuns")
+        .and_then(Value::as_array)
+    {
+        for run in runs {
+            let name = run
+                .pointer("/element/type/imageType/image/sources/0/clientResource/imageName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name.contains("EXPLICIT") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_responsive_item(item: &Value) -> Option<BrowseItem> {
@@ -336,6 +482,7 @@ fn parse_responsive_item(item: &Value) -> Option<BrowseItem> {
 
     let target = extract_browse_target(item.get("navigationEndpoint").or(title_nav).or(overlay_nav))?;
     let is_artist = matches!(target, BrowseTarget::Artist { .. });
+    let show_chevron = is_collection_target(&target);
     Some(BrowseItem::Card {
         title,
         subtitle,
@@ -343,6 +490,8 @@ fn parse_responsive_item(item: &Value) -> Option<BrowseItem> {
         thumbnails,
         is_artist,
         is_video,
+        is_explicit,
+        show_chevron,
     })
 }
 
@@ -361,6 +510,9 @@ fn parse_two_row_item(item: &Value) -> Option<BrowseItem> {
     let aspect = item.get("aspectRatio").and_then(Value::as_str).unwrap_or("");
     let is_video = aspect.contains("16_9") || is_video_music_type(extract_video_type(nav));
     let is_artist = matches!(target, BrowseTarget::Artist { .. });
+    let is_explicit = is_explicit_badges(item.get("subtitleBadges"))
+        || is_explicit_badges(item.get("badges"));
+    let show_chevron = is_collection_target(&target);
 
     Some(BrowseItem::Card {
         title,
@@ -369,6 +521,8 @@ fn parse_two_row_item(item: &Value) -> Option<BrowseItem> {
         thumbnails,
         is_artist,
         is_video,
+        is_explicit,
+        show_chevron,
     })
 }
 
@@ -386,6 +540,7 @@ fn parse_multi_row_item(item: &Value) -> Option<BrowseItem> {
         )
     });
     let target = extract_browse_target(nav)?;
+    let is_explicit = is_explicit_badges(item.get("badges"));
     if let BrowseTarget::Video {
         video_id,
         playlist_id,
@@ -399,7 +554,7 @@ fn parse_multi_row_item(item: &Value) -> Option<BrowseItem> {
                 album: None,
                 duration: None,
                 thumbnails,
-                is_explicit: false,
+                is_explicit,
             },
             subtitle,
             is_video: is_video_music_type(extract_video_type(nav)),
@@ -407,6 +562,7 @@ fn parse_multi_row_item(item: &Value) -> Option<BrowseItem> {
         });
     }
     let is_artist = matches!(target, BrowseTarget::Artist { .. });
+    let show_chevron = is_collection_target(&target);
     Some(BrowseItem::Card {
         title,
         subtitle,
@@ -414,6 +570,120 @@ fn parse_multi_row_item(item: &Value) -> Option<BrowseItem> {
         thumbnails,
         is_artist,
         is_video: false,
+        is_explicit,
+        show_chevron,
+    })
+}
+
+fn parse_lockup_subtitle(item: &Value) -> String {
+    let Some(rows) = item
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for row in rows {
+        if let Some(meta_parts) = row.get("metadataParts").and_then(Value::as_array) {
+            for part in meta_parts {
+                if let Some(text) = join_runs(part.get("text")) {
+                    parts.push(text);
+                }
+            }
+        }
+    }
+    parts.join(" • ")
+}
+
+fn parse_lockup_item(item: &Value) -> Option<BrowseItem> {
+    let title = join_runs(item.pointer("/metadata/lockupMetadataViewModel/title"))
+        .or_else(|| join_runs(item.get("title")))?;
+    let subtitle = parse_lockup_subtitle(item);
+    let thumbnails = extract_thumbnails(
+        item.pointer("/contentImage/thumbnailViewModel/image/sources")
+            .or_else(|| {
+                item.pointer(
+                    "/contentImage/collectionThumbnailViewModel/primaryThumbnail/thumbnailViewModel/image/sources",
+                )
+            })
+            .or_else(|| item.pointer("/contentImage/musicThumbnailViewModel/image/sources"))
+            .or_else(|| item.pointer("/contentImage/image/sources"))
+            .or_else(|| item.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
+            .or_else(|| item.pointer("/thumbnail/thumbnails")),
+    );
+
+    let nav = item
+        .pointer("/rendererContext/commandContext/onTap/innertubeCommand")
+        .or_else(|| item.pointer("/rendererContext/commandContext/onTap"))
+        .or_else(|| item.pointer("/onTap/innertubeCommand"))
+        .or_else(|| item.get("onTap"))
+        .or_else(|| item.get("navigationEndpoint"))
+        .or_else(|| item.pointer("/contentImage/thumbnailViewModel/onTap/innertubeCommand"));
+
+    let content_type = item
+        .get("contentType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let target = extract_browse_target(nav).or_else(|| {
+        let content_id = item.get("contentId").and_then(Value::as_str)?.trim();
+        if content_id.is_empty() {
+            return None;
+        }
+        if content_type.contains("ALBUM") || content_id.starts_with("MPREb_") {
+            Some(BrowseTarget::Album {
+                browse_id: content_id.to_owned(),
+            })
+        } else if content_type.contains("ARTIST") || content_id.starts_with("UC") {
+            Some(BrowseTarget::Artist {
+                browse_id: content_id.to_owned(),
+            })
+        } else if content_type.contains("PLAYLIST")
+            || content_type.contains("COLLECTION")
+            || content_type.contains("SHOW")
+            || content_type.contains("PODCAST")
+            || content_id.starts_with("VL")
+            || content_id.starts_with("PL")
+            || content_id.starts_with("RDCLAK")
+            || content_id.starts_with("OLAK5uy_")
+        {
+            Some(BrowseTarget::Playlist {
+                browse_id: content_id.to_owned(),
+            })
+        } else if is_playable_video_id(content_id) {
+            Some(BrowseTarget::Video {
+                video_id: content_id.to_owned(),
+                playlist_id: None,
+            })
+        } else {
+            None
+        }
+    })?;
+
+    let aspect = item
+        .pointer("/contentImage/thumbnailViewModel/aspectRatio")
+        .or_else(|| item.get("aspectRatio"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_video = aspect.contains("16_9")
+        || aspect.contains("16_BY_9")
+        || aspect.contains("16By9")
+        || is_video_music_type(extract_video_type(nav));
+    let is_artist = matches!(target, BrowseTarget::Artist { .. });
+    let is_explicit = lockup_has_explicit_badge(item);
+    let show_chevron = is_collection_target(&target)
+        || content_type.contains("PLAYLIST")
+        || content_type.contains("ALBUM")
+        || content_type.contains("COLLECTION");
+
+    Some(BrowseItem::Card {
+        title,
+        subtitle,
+        target,
+        thumbnails,
+        is_artist,
+        is_video,
+        is_explicit,
+        show_chevron,
     })
 }
 
@@ -456,7 +726,110 @@ fn parse_item(raw: &Value) -> Option<BrowseItem> {
     if let Some(r) = raw.get("musicNavigationButtonRenderer") {
         return parse_nav_button(r);
     }
+    if let Some(r) = raw.get("lockupViewModel") {
+        return parse_lockup_item(r);
+    }
     None
+}
+
+fn is_speed_dial_title(title: Option<&str>) -> bool {
+    title.is_some_and(|t| t.trim().eq_ignore_ascii_case("speed dial"))
+}
+
+fn collect_grid_items(val: &Value, depth: u8, out: &mut Vec<BrowseItem>) {
+    if depth > 8 {
+        return;
+    }
+    if let Some(item) = parse_item(val) {
+        out.push(item);
+        return;
+    }
+    if let Some(list) = val.as_array() {
+        for entry in list {
+            collect_grid_items(entry, depth + 1, out);
+        }
+        return;
+    }
+    if let Some(obj) = val.as_object() {
+        for key in [
+            "contents",
+            "pages",
+            "items",
+            "rows",
+            "gridLayout",
+            "gridLayoutRenderer",
+            "gridLayoutViewModel",
+            "containerLayout",
+            "containerLayoutViewModel",
+            "gridCarouselShelfPage",
+            "musicGridCarouselShelfPageRenderer",
+            "gridCarouselShelfContents",
+            "content",
+            "shelf",
+            "renderer",
+            "viewModel",
+        ] {
+            if let Some(child) = obj.get(key) {
+                collect_grid_items(child, depth + 1, out);
+            }
+        }
+    }
+}
+
+fn parse_grid_carousel_shelf(obj: &Value, force_speed_dial: bool) -> Option<BrowseShelf> {
+    let header = obj
+        .pointer("/header/sectionHeaderViewModel")
+        .or_else(|| obj.get("sectionHeaderViewModel"))
+        .or_else(|| obj.pointer("/header/musicCarouselShelfBasicHeaderRenderer"))
+        .or_else(|| obj.pointer("/header/gridHeaderRenderer"))
+        .or_else(|| obj.pointer("/header/shelfHeaderLayout"))
+        .or_else(|| obj.get("header"));
+    let title = header.and_then(|h| {
+        join_runs(h.get("headline"))
+            .or_else(|| join_runs(h.get("title")))
+            .or_else(|| join_runs(h.get("heading")))
+    });
+    let strapline = header.and_then(|h| {
+        join_runs(h.get("strapline")).or_else(|| join_runs(h.get("subtitle")))
+    });
+    let strapline_thumbnail = extract_header_thumbnail(header);
+    let action = parse_action_button(header);
+
+    let mut items = Vec::new();
+    for key in ["contents", "pages", "items", "rows", "gridCarouselShelfContents"] {
+        if let Some(child) = obj.get(key) {
+            collect_grid_items(child, 0, &mut items);
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+
+    let all_nav = items
+        .iter()
+        .all(|i| matches!(i, BrowseItem::NavButton { .. }));
+    let has_tracks = items.iter().any(|i| matches!(i, BrowseItem::Track { .. }));
+    let num_rows = parse_u64_field(obj.get("numItemsPerColumn")).unwrap_or(2);
+    let layout = if force_speed_dial || is_speed_dial_title(title.as_deref()) {
+        ShelfLayout::SpeedDial { rows_per_page: 2 }
+    } else if all_nav {
+        ShelfLayout::NavigationGrid
+    } else if has_tracks && num_rows >= 2 {
+        ShelfLayout::TrackColumns {
+            rows_per_column: num_rows,
+        }
+    } else {
+        ShelfLayout::CardGrid
+    };
+
+    Some(BrowseShelf {
+        title,
+        strapline,
+        strapline_thumbnail,
+        layout,
+        items,
+        action,
+    })
 }
 
 fn parse_u64_field(val: Option<&Value>) -> Option<usize> {
@@ -466,11 +839,28 @@ fn parse_u64_field(val: Option<&Value>) -> Option<usize> {
         .or_else(|| val.as_str().and_then(|s| s.parse::<usize>().ok()))
 }
 
-fn parse_shelf(sec: &Value) -> Option<BrowseShelf> {
+fn parse_shelves(sec: &Value) -> Vec<BrowseShelf> {
+    if let Some(item_sec) = sec.get("itemSectionRenderer") {
+        return item_sec
+            .get("contents")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(parse_shelves)
+            .collect();
+    }
+
     if let Some(carousel) = sec.get("musicCarouselShelfRenderer") {
-        let header = carousel.pointer("/header/musicCarouselShelfBasicHeaderRenderer");
-        let title = header.and_then(|h| join_runs(h.get("title")));
-        let strapline = header.and_then(|h| join_runs(h.get("strapline")));
+        let header = carousel
+            .pointer("/header/musicCarouselShelfBasicHeaderRenderer")
+            .or_else(|| carousel.pointer("/header/sectionHeaderViewModel"));
+        let title = header.and_then(|h| {
+            join_runs(h.get("title")).or_else(|| join_runs(h.get("headline")))
+        });
+        let strapline = header.and_then(|h| {
+            join_runs(h.get("strapline")).or_else(|| join_runs(h.get("subtitle")))
+        });
+        let strapline_thumbnail = extract_header_thumbnail(header);
         let action = parse_action_button(header);
         let items: Vec<BrowseItem> = carousel
             .get("contents")
@@ -480,14 +870,16 @@ fn parse_shelf(sec: &Value) -> Option<BrowseShelf> {
             .filter_map(parse_item)
             .collect();
         if items.is_empty() {
-            return None;
+            return Vec::new();
         }
         let all_nav = items
             .iter()
             .all(|i| matches!(i, BrowseItem::NavButton { .. }));
         let has_tracks = items.iter().any(|i| matches!(i, BrowseItem::Track { .. }));
         let num_rows = parse_u64_field(carousel.get("numItemsPerColumn")).unwrap_or(1);
-        let layout = if all_nav {
+        let layout = if is_speed_dial_title(title.as_deref()) {
+            ShelfLayout::SpeedDial { rows_per_page: 2 }
+        } else if all_nav {
             ShelfLayout::NavigationGrid
         } else if has_tracks && num_rows >= 2 {
             ShelfLayout::TrackColumns {
@@ -498,21 +890,27 @@ fn parse_shelf(sec: &Value) -> Option<BrowseShelf> {
         } else {
             ShelfLayout::Carousel
         };
-        return Some(BrowseShelf {
+        return vec![BrowseShelf {
             title,
             strapline,
+            strapline_thumbnail,
             layout,
             items,
             action,
-        });
+        }];
     }
 
     if let Some(shelf) = sec.get("musicShelfRenderer") {
-        let header = shelf.pointer("/header/musicShelfHeaderRenderer");
+        let header = shelf
+            .pointer("/header/musicShelfHeaderRenderer")
+            .or_else(|| shelf.pointer("/header/sectionHeaderViewModel"));
         let title = header
-            .and_then(|h| join_runs(h.get("title")))
+            .and_then(|h| join_runs(h.get("title")).or_else(|| join_runs(h.get("headline"))))
             .or_else(|| join_runs(shelf.get("title")));
-        let strapline = header.and_then(|h| join_runs(h.get("strapline")));
+        let strapline = header.and_then(|h| {
+            join_runs(h.get("strapline")).or_else(|| join_runs(h.get("subtitle")))
+        });
+        let strapline_thumbnail = extract_header_thumbnail(header);
         let action = parse_action_button(header).or_else(|| {
             let bottom_btn = shelf.pointer("/bottomEndpoint")?;
             let text = join_runs(shelf.get("bottomText"))?;
@@ -527,21 +925,27 @@ fn parse_shelf(sec: &Value) -> Option<BrowseShelf> {
             .filter_map(parse_item)
             .collect();
         if items.is_empty() {
-            return None;
+            return Vec::new();
         }
-        return Some(BrowseShelf {
+        return vec![BrowseShelf {
             title,
             strapline,
+            strapline_thumbnail,
             layout: ShelfLayout::List,
             items,
             action,
-        });
+        }];
     }
 
     if let Some(grid) = sec.get("gridRenderer") {
-        let title = grid
-            .pointer("/header/gridHeaderRenderer/title")
-            .and_then(|v| join_runs(Some(v)));
+        let header = grid
+            .pointer("/header/gridHeaderRenderer")
+            .or_else(|| grid.pointer("/header/sectionHeaderViewModel"));
+        let title = header.and_then(|h| {
+            join_runs(h.get("title")).or_else(|| join_runs(h.get("headline")))
+        });
+        let strapline_thumbnail = extract_header_thumbnail(header);
+        let action = parse_action_button(header);
         let items: Vec<BrowseItem> = grid
             .get("items")
             .and_then(Value::as_array)
@@ -550,26 +954,70 @@ fn parse_shelf(sec: &Value) -> Option<BrowseShelf> {
             .filter_map(parse_item)
             .collect();
         if items.is_empty() {
-            return None;
+            return Vec::new();
         }
         let all_nav = items
             .iter()
             .all(|i| matches!(i, BrowseItem::NavButton { .. }));
-        let layout = if all_nav {
+        let layout = if is_speed_dial_title(title.as_deref()) {
+            ShelfLayout::SpeedDial { rows_per_page: 2 }
+        } else if all_nav {
             ShelfLayout::NavigationGrid
         } else {
             ShelfLayout::CardGrid
         };
-        return Some(BrowseShelf {
+        return vec![BrowseShelf {
             title,
             strapline: None,
+            strapline_thumbnail,
             layout,
             items,
-            action: None,
-        });
+            action,
+        }];
     }
 
-    None
+    for key in [
+        "musicGridCarouselShelfRenderer",
+        "gridCarouselShelfRenderer",
+        "musicGridCarouselShelfViewModel",
+        "gridCarouselShelfViewModel",
+        "gridShelfViewModel",
+    ] {
+        if let Some(obj) = sec.get(key)
+            && let Some(shelf) = parse_grid_carousel_shelf(obj, true)
+        {
+            return vec![shelf];
+        }
+    }
+
+    if let Some(model) = sec.pointer("/elementRenderer/newElement/type/componentType/model")
+        && let Some(map) = model.as_object()
+    {
+        for (k, v) in map {
+            let lower = k.to_ascii_lowercase();
+            if (lower.contains("gridcarousel") || lower.contains("gridshelf") || lower.contains("speeddial"))
+                && let Some(shelf) = parse_grid_carousel_shelf(v, true)
+            {
+                return vec![shelf];
+            }
+        }
+    }
+
+    if let Some(map) = sec.as_object() {
+        for (k, v) in map {
+            let lower = k.to_ascii_lowercase();
+            if lower.contains("gridcarousel")
+                || lower.contains("gridshelf")
+                || lower.contains("speeddial")
+            {
+                if let Some(shelf) = parse_grid_carousel_shelf(v, true) {
+                    return vec![shelf];
+                }
+            }
+        }
+    }
+
+    Vec::new()
 }
 
 fn extract_continuation_token(raw: &Value, sections: &[Value]) -> Option<String> {
@@ -610,7 +1058,30 @@ pub fn parse_browse_page(browse_id: &str, raw: &Value) -> BrowsePage {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let shelves = sections.iter().filter_map(parse_shelf).collect();
+    let mut shelves = Vec::new();
+    for sec in sections {
+        let parsed = parse_shelves(sec);
+        if parsed.is_empty() && sec.get("continuationItemRenderer").is_none() {
+            if let Some(map) = sec.as_object() {
+                let top_keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                let child_keys: Vec<(&str, Vec<&str>)> = map
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.as_object()
+                            .map(|cm| (k.as_str(), cm.keys().map(String::as_str).collect()))
+                    })
+                    .collect();
+                tracing::info!(
+                    browse_id,
+                    keys = ?top_keys,
+                    child_keys = ?child_keys,
+                    "skipped unrecognized browse section"
+                );
+            }
+        } else {
+            shelves.extend(parsed);
+        }
+    }
     let continuation = extract_continuation_token(raw, sections);
 
     BrowsePage {
@@ -940,5 +1411,209 @@ mod tests {
         assert_eq!(tracks[0].video_id, "xm4xk-GE6rY");
         assert_eq!(tracks[0].title, "KATAMARI");
         assert_eq!(tracks[0].artists[0].name, "femtanyl");
+    }
+
+    #[test]
+    fn parses_speed_dial_grid_carousel_lockups_and_history_action() {
+        let raw = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicGridCarouselShelfRenderer": {
+                                                "header": {
+                                                    "sectionHeaderViewModel": {
+                                                        "headline": { "content": "Speed dial" },
+                                                        "trailingButtons": [
+                                                            {
+                                                                "buttonViewModel": {
+                                                                    "title": "History",
+                                                                    "onTap": {
+                                                                        "innertubeCommand": {
+                                                                            "browseEndpoint": { "browseId": "FEmusic_history" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        ]
+                                                    }
+                                                },
+                                                "contents": [
+                                                    {
+                                                        "gridLayout": {
+                                                            "contents": [
+                                                                {
+                                                                    "lockupViewModel": {
+                                                                        "contentId": "coT-TN5U1V8",
+                                                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                                        "contentImage": {
+                                                                            "thumbnailViewModel": {
+                                                                                "image": {
+                                                                                    "sources": [
+                                                                                        { "url": "https://lh3.googleusercontent.com/s1", "width": 544, "height": 544 }
+                                                                                    ]
+                                                                                },
+                                                                                "overlays": [
+                                                                                    {
+                                                                                        "thumbnailBottomOverlayViewModel": {
+                                                                                            "badges": [
+                                                                                                {
+                                                                                                    "thumbnailBadgeViewModel": {
+                                                                                                        "icon": { "sources": [{ "clientResource": { "imageName": "MUSIC_EXPLICIT_BADGE" } }] }
+                                                                                                    }
+                                                                                                }
+                                                                                            ]
+                                                                                        }
+                                                                                    }
+                                                                                ]
+                                                                            }
+                                                                        },
+                                                                        "metadata": {
+                                                                            "lockupMetadataViewModel": {
+                                                                                "title": { "content": "still love you (Slowed)" }
+                                                                            }
+                                                                        },
+                                                                        "rendererContext": {
+                                                                            "commandContext": {
+                                                                                "onTap": {
+                                                                                    "innertubeCommand": {
+                                                                                        "watchEndpoint": { "videoId": "coT-TN5U1V8" }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                },
+                                                                {
+                                                                    "lockupViewModel": {
+                                                                        "contentId": "VLPLabc123",
+                                                                        "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                                                                        "contentImage": {
+                                                                            "collectionThumbnailViewModel": {
+                                                                                "primaryThumbnail": {
+                                                                                    "thumbnailViewModel": {
+                                                                                        "image": {
+                                                                                            "sources": [
+                                                                                                { "url": "https://lh3.googleusercontent.com/p1", "width": 544, "height": 544 }
+                                                                                            ]
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        "metadata": {
+                                                                            "lockupMetadataViewModel": {
+                                                                                "title": { "content": "fantasia2009" }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "musicCarouselShelfRenderer": {
+                                                        "header": {
+                                                            "musicCarouselShelfBasicHeaderRenderer": {
+                                                                "strapline": { "runs": [{ "text": "SIMILAR TO" }] },
+                                                                "title": { "runs": [{ "text": "ZERTAL" }] },
+                                                                "thumbnail": {
+                                                                    "musicThumbnailRenderer": {
+                                                                        "thumbnail": {
+                                                                            "thumbnails": [{ "url": "https://lh3.googleusercontent.com/artist", "width": 120, "height": 120 }]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                        "contents": [{
+                                                            "musicTwoRowItemRenderer": {
+                                                                "title": { "runs": [{ "text": "Some Mix" }] },
+                                                                "subtitle": { "runs": [{ "text": "Artist" }] },
+                                                                "aspectRatio": "MUSIC_TWO_ROW_ITEM_THUMBNAIL_ASPECT_RATIO_RECTANGLE_16_9",
+                                                                "navigationEndpoint": { "watchEndpoint": { "videoId": "xm4xk-GE6rY" } }
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let page = parse_browse_page("FEmusic_home", &raw);
+        assert_eq!(page.shelves.len(), 2);
+
+        let speed = &page.shelves[0];
+        assert_eq!(speed.title.as_deref(), Some("Speed dial"));
+        assert_eq!(speed.layout, ShelfLayout::SpeedDial { rows_per_page: 2 });
+        let action = speed.action.as_ref().expect("History action");
+        assert_eq!(action.label, "History");
+        assert_eq!(
+            action.target,
+            BrowseTarget::Page {
+                browse_id: "FEmusic_history".to_owned(),
+                params: None,
+            }
+        );
+        assert_eq!(speed.items.len(), 2);
+        match &speed.items[0] {
+            BrowseItem::Card {
+                title,
+                subtitle,
+                target,
+                is_explicit,
+                show_chevron,
+                is_video,
+                ..
+            } => {
+                assert_eq!(title, "still love you (Slowed)");
+                assert!(subtitle.is_empty());
+                assert!(matches!(target, BrowseTarget::Video { video_id, .. } if video_id == "coT-TN5U1V8"));
+                assert!(*is_explicit);
+                assert!(!*show_chevron);
+                assert!(!*is_video);
+            }
+            other => panic!("expected Card, got {other:?}"),
+        }
+        match &speed.items[1] {
+            BrowseItem::Card {
+                title,
+                target,
+                show_chevron,
+                ..
+            } => {
+                assert_eq!(title, "fantasia2009");
+                assert!(matches!(target, BrowseTarget::Playlist { browse_id } if browse_id == "VLPLabc123"));
+                assert!(*show_chevron);
+            }
+            other => panic!("expected Card, got {other:?}"),
+        }
+
+        let similar = &page.shelves[1];
+        assert_eq!(similar.strapline.as_deref(), Some("SIMILAR TO"));
+        assert_eq!(
+            similar.strapline_thumbnail.as_deref(),
+            Some("https://lh3.googleusercontent.com/artist")
+        );
+        assert!(matches!(
+            &similar.items[0],
+            BrowseItem::Card { is_video: true, .. }
+        ));
     }
 }

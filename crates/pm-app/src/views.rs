@@ -222,19 +222,29 @@ fn carousel_arrow_btn(
         .child(material_icon(icon, 18.0, p.text))
 }
 
-pub(crate) fn artwork(url: Option<&str>, size_px: f32, radius_px: f32, p: ThemePalette) -> AnyElement {
+fn artwork_rect(
+    url: Option<&str>,
+    width_px: f32,
+    height_px: f32,
+    radius_px: f32,
+    p: ThemePalette,
+) -> AnyElement {
+    let max_dim = width_px.max(height_px).ceil().max(1.0) as u32;
     if let Some(src) = url.filter(|u| !u.is_empty()) {
-        let sized = optimize_artwork_url(src, size_px.ceil().max(1.0) as u32);
+        let sized = optimize_artwork_url(src, max_dim);
         img(sized)
-            .size(px(size_px))
+            .w(px(width_px))
+            .h(px(height_px))
             .flex_shrink_0()
             .rounded(px(radius_px))
             .object_fit(ObjectFit::Cover)
             .bg(p.surface_active)
             .into_any_element()
     } else {
+        let min_dim = width_px.min(height_px);
         div()
-            .size(px(size_px))
+            .w(px(width_px))
+            .h(px(height_px))
             .flex_shrink_0()
             .rounded(px(radius_px))
             .bg(p.surface_active)
@@ -245,11 +255,15 @@ pub(crate) fn artwork(url: Option<&str>, size_px: f32, radius_px: f32, p: ThemeP
             .justify_center()
             .child(material_icon(
                 MaterialIcon::MusicNote,
-                (size_px * 0.42).clamp(16.0, 56.0),
+                (min_dim * 0.42).clamp(16.0, 56.0),
                 p.text_muted,
             ))
             .into_any_element()
     }
+}
+
+pub(crate) fn artwork(url: Option<&str>, size_px: f32, radius_px: f32, p: ThemePalette) -> AnyElement {
+    artwork_rect(url, size_px, size_px, radius_px, p)
 }
 
 fn section_heading(title: impl Into<SharedString>, p: ThemePalette) -> Div {
@@ -260,35 +274,56 @@ fn section_heading(title: impl Into<SharedString>, p: ThemePalette) -> Div {
         .child(title.into())
 }
 
-fn shelf_header(
+fn shelf_header_with_avatar(
     strapline: Option<&str>,
+    strapline_avatar: Option<&str>,
     title: impl Into<SharedString>,
     right_slot: Option<AnyElement>,
     p: ThemePalette,
 ) -> Div {
+    let text_col = div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .when_some(strapline.map(|s| s.to_uppercase()), |el, s| {
+            el.child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p.text_muted)
+                    .child(SharedString::from(s)),
+            )
+        })
+        .child(section_heading(title, p));
+
+    let left = match strapline_avatar.filter(|u| !u.is_empty()) {
+        Some(url) => div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(artwork(Some(url), 44.0, 22.0, p))
+            .child(text_col),
+        None => text_col,
+    };
+
     div()
         .flex()
         .flex_row()
         .items_end()
         .justify_between()
         .gap_4()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .when_some(strapline.map(|s| s.to_uppercase()), |el, s| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(p.text_muted)
-                            .child(SharedString::from(s)),
-                    )
-                })
-                .child(section_heading(title, p)),
-        )
+        .child(left)
         .when_some(right_slot, |el, right| el.child(right))
+}
+
+fn shelf_header(
+    strapline: Option<&str>,
+    title: impl Into<SharedString>,
+    right_slot: Option<AnyElement>,
+    p: ThemePalette,
+) -> Div {
+    shelf_header_with_avatar(strapline, None, title, right_slot, p)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,22 +520,24 @@ fn render_track_grid(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_shelf_card(
+fn render_shelf_card_sized(
     id: impl Into<ElementId>,
     thumb: Option<&str>,
     title: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
     circular: bool,
+    is_video: bool,
     p: ThemePalette,
     on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
     cx: &mut Context<PineappleApp>,
 ) -> impl IntoElement {
-    let art_size = 152.0;
-    let radius = if circular { art_size * 0.5 } else { 6.0 };
+    let art_h = 152.0;
+    let art_w = if is_video && !circular { 270.0 } else { 152.0 };
+    let radius = if circular { art_h * 0.5 } else { 6.0 };
 
     div()
         .id(id)
-        .w(px(art_size + 12.0))
+        .w(px(art_w + 12.0))
         .flex_shrink_0()
         .p_1p5()
         .rounded_lg()
@@ -510,7 +547,7 @@ fn render_shelf_card(
         .cursor(CursorStyle::PointingHand)
         .hover(move |s| s.bg(p.surface))
         .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-        .child(artwork(thumb, art_size, radius, p))
+        .child(artwork_rect(thumb, art_w, art_h, radius, p))
         .child(
             div()
                 .flex()
@@ -535,6 +572,20 @@ fn render_shelf_card(
                         .child(subtitle.into()),
                 ),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_shelf_card(
+    id: impl Into<ElementId>,
+    thumb: Option<&str>,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    circular: bool,
+    p: ThemePalette,
+    on_click: impl Fn(&mut PineappleApp, &mut Window, &mut Context<PineappleApp>) + 'static,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
+    render_shelf_card_sized(id, thumb, title, subtitle, circular, false, p, on_click, cx)
 }
 
 fn render_album_shelf_card(
@@ -640,6 +691,31 @@ fn render_carousel_shelf_with_action(
     p: ThemePalette,
     cx: &mut Context<PineappleApp>,
 ) -> Div {
+    render_carousel_shelf_full(
+        app,
+        shelf_key,
+        strapline,
+        None,
+        title,
+        extra_action,
+        cards,
+        p,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_carousel_shelf_full(
+    app: &PineappleApp,
+    shelf_key: &str,
+    strapline: Option<&str>,
+    strapline_avatar: Option<&str>,
+    title: impl Into<SharedString>,
+    extra_action: Option<AnyElement>,
+    cards: Vec<AnyElement>,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Div {
     let page_size: usize = if app.sidebar_collapsed { 6 } else { 5 };
     let total = cards.len();
     let offset = app
@@ -720,7 +796,13 @@ fn render_carousel_shelf_with_action(
         .flex()
         .flex_col()
         .gap_3()
-        .child(shelf_header(strapline, title, controls, p))
+        .child(shelf_header_with_avatar(
+            strapline,
+            strapline_avatar,
+            title,
+            controls,
+            p,
+        ))
         .child(card_row)
 }
 
@@ -1477,15 +1559,17 @@ pub fn render_main_content(
         return render_now_playing_page(app, cx).into_any_element();
     }
 
-    let vh = f32::from(window.viewport_size().height).max(600.0);
+    let viewport_size = window.viewport_size();
+    let vw = f32::from(viewport_size.width).max(640.0);
+    let vh = f32::from(viewport_size.height).max(600.0);
     let ambient = render_ambient_backdrop(app, vh, p);
 
     let body = if let Some(detail) = &app.detail_page {
-        render_detail_page(app, detail, cx).into_any_element()
+        render_detail_page(app, detail, vw, cx).into_any_element()
     } else {
         match app.nav_tab {
-            NavTab::Home => render_home_page(app, cx).into_any_element(),
-            NavTab::Explore => render_explore_page(app, cx).into_any_element(),
+            NavTab::Home => render_home_page(app, vw, cx).into_any_element(),
+            NavTab::Explore => render_explore_page(app, vw, cx).into_any_element(),
             NavTab::Library => render_library_page(app, cx).into_any_element(),
             NavTab::Search => render_search_page(app, cx).into_any_element(),
             NavTab::Queue => render_queue_page(app, cx).into_any_element(),
@@ -1577,6 +1661,7 @@ fn render_browse_item_card(
             target,
             thumbnails,
             is_artist,
+            is_video,
             ..
         } => {
             let thumb = thumbnails.first().map(|t| t.url.as_str());
@@ -1585,12 +1670,13 @@ fn render_browse_item_card(
             let subtitle_owned = subtitle.clone();
             let thumbs_owned = thumbnails.clone();
             Some(
-                render_shelf_card(
+                render_shelf_card_sized(
                     SharedString::from(format!("{id_prefix}_card_{idx}")),
                     thumb,
                     title.clone(),
                     subtitle.clone(),
                     *is_artist,
+                    *is_video,
                     p,
                     move |this, _, cx| match &target_owned {
                         BrowseTarget::Video { video_id, .. } => this.play_browse_card(
@@ -1608,17 +1694,21 @@ fn render_browse_item_card(
             )
         }
         BrowseItem::Track {
-            track, subtitle, ..
+            track,
+            subtitle,
+            is_video,
+            ..
         } => {
             let thumb = track.best_thumbnail().map(|t| t.url.as_str());
             let play_track = track.clone();
             Some(
-                render_shelf_card(
+                render_shelf_card_sized(
                     SharedString::from(format!("{id_prefix}_trkcard_{idx}")),
                     thumb,
                     track.title.clone(),
                     subtitle.clone(),
                     false,
+                    *is_video,
                     p,
                     move |this, _, cx| this.play_track_now(play_track.clone(), cx),
                     cx,
@@ -1630,12 +1720,224 @@ fn render_browse_item_card(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_speed_dial_tile(
+    id_prefix: &str,
+    idx: usize,
+    item: &BrowseItem,
+    tile_px: f32,
+    p: ThemePalette,
+    cx: &mut Context<PineappleApp>,
+) -> Option<AnyElement> {
+    let (title, thumb, is_explicit, is_collection, click_kind): (
+        String,
+        Option<String>,
+        bool,
+        bool,
+        Option<(BrowseTarget, String, Vec<pm_core::Thumbnail>)>,
+    ) = match item {
+        BrowseItem::Card {
+            title,
+            subtitle,
+            target,
+            thumbnails,
+            is_explicit,
+            show_chevron,
+            ..
+        } => {
+            let is_coll = *show_chevron
+                || matches!(
+                    target,
+                    BrowseTarget::Album { .. }
+                        | BrowseTarget::Playlist { .. }
+                        | BrowseTarget::WatchPlaylist { .. }
+                );
+            (
+                title.clone(),
+                thumbnails.first().map(|t| t.url.clone()),
+                *is_explicit,
+                is_coll,
+                Some((target.clone(), subtitle.clone(), thumbnails.clone())),
+            )
+        }
+        BrowseItem::Track {
+            track, subtitle, ..
+        } => (
+            track.title.clone(),
+            track.best_thumbnail().map(|t| t.url.clone()),
+            track.is_explicit,
+            false,
+            Some((
+                BrowseTarget::Video {
+                    video_id: track.video_id.clone(),
+                    playlist_id: None,
+                },
+                subtitle.clone(),
+                track.thumbnails.clone(),
+            )),
+        ),
+        BrowseItem::NavButton { .. } => return None,
+    };
+
+    let (target, subtitle, thumbs) = click_kind?;
+    let group_name: SharedString = SharedString::from(format!("{id_prefix}_sd_grp_{idx}"));
+    let scrim_h = (tile_px * 0.48).round();
+    let title_for_click = title.clone();
+
+    let cover: AnyElement = match thumb.as_deref().filter(|u| !u.is_empty()) {
+        Some(url) => img(optimize_artwork_url(url, tile_px.ceil().max(1.0) as u32))
+            .size(px(tile_px))
+            .object_fit(ObjectFit::Cover)
+            .bg(p.surface_active)
+            .into_any_element(),
+        None => div()
+            .size(px(tile_px))
+            .bg(p.surface_active)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(material_icon(
+                MaterialIcon::MusicNote,
+                (tile_px * 0.34).clamp(24.0, 56.0),
+                p.text_muted,
+            ))
+            .into_any_element(),
+    };
+
+    let hover_overlay: AnyElement = if is_collection {
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x0000002e))
+            .opacity(0.0)
+            .group_hover(group_name.clone(), |s| s.opacity(1.0))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(10.))
+                    .bottom(px(34.))
+                    .size(px(36.))
+                    .rounded_full()
+                    .bg(rgba(0x000000cc))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(material_icon(MaterialIcon::Play, 20.0, rgb(0xffffff))),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000073))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .group_hover(group_name.clone(), |s| s.opacity(1.0))
+            .child(material_icon(MaterialIcon::Play, 48.0, rgb(0xffffff)))
+            .into_any_element()
+    };
+
+    Some(
+        div()
+            .id(SharedString::from(format!("{id_prefix}_sd_{idx}")))
+            .group(group_name)
+            .relative()
+            .size(px(tile_px))
+            .flex_shrink_0()
+            .rounded_lg()
+            .overflow_hidden()
+            .cursor(CursorStyle::PointingHand)
+            .on_click(cx.listener(move |this, _, _, cx| match &target {
+                BrowseTarget::Video { video_id, .. } => this.play_browse_card(
+                    video_id.clone(),
+                    title_for_click.clone(),
+                    subtitle.clone(),
+                    thumbs.clone(),
+                    cx,
+                ),
+                other => this.open_browse_target(other.clone(), cx),
+            }))
+            .child(cover)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(scrim_h))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0x00000000), 0.0),
+                        linear_color_stop(rgba(0x000000cc), 1.0),
+                    )),
+            )
+            .child(hover_overlay)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .px(px(10.))
+                    .pb(px(9.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .truncate()
+                                    .child(SharedString::from(title)),
+                            )
+                            .when(is_collection, |el| {
+                                el.child(material_icon(
+                                    MaterialIcon::ChevronRight,
+                                    16.0,
+                                    rgb(0xffffff),
+                                ))
+                            }),
+                    )
+                    .when(is_explicit, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgba(0xffffff30))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(0xffffff))
+                                .child("E"),
+                        )
+                    }),
+            )
+            .into_any_element(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_browse_shelf(
     app: &PineappleApp,
     prefix: &str,
     sec_idx: usize,
     shelf: &BrowseShelf,
     current_id: Option<&str>,
+    viewport_w: f32,
     p: ThemePalette,
     cx: &mut Context<PineappleApp>,
 ) -> AnyElement {
@@ -1686,6 +1988,137 @@ fn render_browse_shelf(
     };
 
     match shelf.layout {
+        ShelfLayout::SpeedDial { rows_per_page } => {
+            let content_w = if app.sidebar_collapsed {
+                viewport_w - 224.0
+            } else {
+                viewport_w - 336.0
+            }
+            .max(544.0);
+            let cols: usize = if content_w >= 960.0 { 6 } else { 4 };
+            let rows = rows_per_page.max(1);
+            let page_size = cols * rows;
+            let gap_x = 16.0_f32;
+            let gap_y = 12.0_f32;
+            let tile_px = ((content_w - (cols - 1) as f32 * gap_x) / cols as f32)
+                .floor()
+                .clamp(124.0, 188.0);
+
+            let total = shelf.items.len();
+            let offset = app
+                .shelf_offsets
+                .get(&shelf_key)
+                .copied()
+                .unwrap_or(0)
+                .min(total.saturating_sub(page_size));
+            let key_prev = shelf_key.clone();
+            let key_next = shelf_key.clone();
+            let arrows = (total > page_size).then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(carousel_arrow_btn(
+                        SharedString::from(format!("shelf_prev_{shelf_key}")),
+                        MaterialIcon::ChevronLeft,
+                        offset > 0,
+                        p,
+                        move |this, _, cx| {
+                            this.page_shelf(
+                                key_prev.clone(),
+                                -(page_size as isize),
+                                total,
+                                page_size,
+                                cx,
+                            )
+                        },
+                        cx,
+                    ))
+                    .child(carousel_arrow_btn(
+                        SharedString::from(format!("shelf_next_{shelf_key}")),
+                        MaterialIcon::ChevronRight,
+                        offset + page_size < total,
+                        p,
+                        move |this, _, cx| {
+                            this.page_shelf(
+                                key_next.clone(),
+                                page_size as isize,
+                                total,
+                                page_size,
+                                cx,
+                            )
+                        },
+                        cx,
+                    ))
+                    .into_any_element()
+            });
+            let controls = match (header_action, arrows) {
+                (Some(a), Some(ar)) => Some(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(a)
+                        .child(ar)
+                        .into_any_element(),
+                ),
+                (Some(a), None) => Some(a),
+                (None, Some(ar)) => Some(ar),
+                (None, None) => None,
+            };
+
+            let tiles: Vec<AnyElement> = shelf
+                .items
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(page_size)
+                .filter_map(|(i, item)| {
+                    render_speed_dial_tile(&shelf_key, i, item, tile_px, p, cx)
+                })
+                .collect();
+
+            let mut grid = div().flex().flex_col().gap(px(gap_y));
+            let mut tile_iter = tiles.into_iter();
+            loop {
+                let batch: Vec<AnyElement> = tile_iter.by_ref().take(cols).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                grid = grid.child(div().flex().flex_row().gap(px(gap_x)).children(batch));
+            }
+
+            let grid_el: AnyElement = if app.shelf_offsets.contains_key(&shelf_key) {
+                grid.with_animation(
+                    SharedString::from(format!("speed_dial_{shelf_key}_{offset}")),
+                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(0.25 + 0.75 * t.clamp(0.0, 1.0)),
+                )
+                .into_any_element()
+            } else {
+                grid.into_any_element()
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(shelf_header_with_avatar(
+                    shelf.strapline.as_deref(),
+                    shelf.strapline_thumbnail.as_deref(),
+                    if title_str.is_empty() {
+                        "Speed dial".to_owned()
+                    } else {
+                        title_str
+                    },
+                    controls,
+                    p,
+                ))
+                .child(grid_el)
+                .into_any_element()
+        }
         ShelfLayout::NavigationGrid => {
             let has_icons = shelf.items.iter().any(|i| {
                 matches!(
@@ -1789,8 +2222,9 @@ fn render_browse_shelf(
             }
             let mut wrap = div().flex().flex_col().gap_4();
             if !title_str.is_empty() {
-                wrap = wrap.child(shelf_header(
+                wrap = wrap.child(shelf_header_with_avatar(
                     shelf.strapline.as_deref(),
+                    shelf.strapline_thumbnail.as_deref(),
                     title_str,
                     header_action,
                     p,
@@ -1905,8 +2339,9 @@ fn render_browse_shelf(
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(shelf_header(
+                .child(shelf_header_with_avatar(
                     shelf.strapline.as_deref(),
+                    shelf.strapline_thumbnail.as_deref(),
                     title_str,
                     controls,
                     p,
@@ -1986,10 +2421,11 @@ fn render_browse_shelf(
                 .enumerate()
                 .filter_map(|(idx, item)| render_browse_item_card(&shelf_key, idx, item, p, cx))
                 .collect();
-            render_carousel_shelf_with_action(
+            render_carousel_shelf_full(
                 app,
                 &shelf_key,
                 shelf.strapline.as_deref(),
+                shelf.strapline_thumbnail.as_deref(),
                 title_str,
                 header_action,
                 cards,
@@ -2031,7 +2467,11 @@ fn render_browse_chips(
     chips_row
 }
 
-fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
+fn render_home_page(
+    app: &PineappleApp,
+    viewport_w: f32,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
     let p = app.palette;
     let current_id = app.queue.current_track().map(|t| t.video_id.clone());
 
@@ -2097,6 +2537,7 @@ fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl 
             sec_idx,
             shelf,
             current_id.as_deref(),
+            viewport_w,
             p,
             cx,
         ));
@@ -2128,7 +2569,11 @@ fn render_home_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl 
     root
 }
 
-fn render_explore_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> impl IntoElement {
+fn render_explore_page(
+    app: &PineappleApp,
+    viewport_w: f32,
+    cx: &mut Context<PineappleApp>,
+) -> impl IntoElement {
     let p = app.palette;
     let current_id = app.queue.current_track().map(|t| t.video_id.clone());
 
@@ -2157,6 +2602,7 @@ fn render_explore_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
             sec_idx,
             shelf,
             current_id.as_deref(),
+            viewport_w,
             p,
             cx,
         ));
@@ -2167,6 +2613,7 @@ fn render_explore_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> im
 fn render_browse_detail_page(
     app: &PineappleApp,
     page: &BrowsePage,
+    viewport_w: f32,
     cx: &mut Context<PineappleApp>,
 ) -> Div {
     let p = app.palette;
@@ -2207,6 +2654,7 @@ fn render_browse_detail_page(
             sec_idx,
             shelf,
             current_id.as_deref(),
+            viewport_w,
             p,
             cx,
         ));
@@ -2398,6 +2846,7 @@ fn render_search_page(app: &PineappleApp, cx: &mut Context<PineappleApp>) -> imp
 fn render_detail_page(
     app: &PineappleApp,
     detail: &DetailPage,
+    viewport_w: f32,
     cx: &mut Context<PineappleApp>,
 ) -> AnyElement {
     let p = app.palette;
@@ -2405,7 +2854,7 @@ fn render_detail_page(
 
     let (kind_label, title, subtitle, thumb, tracks) = match detail {
         DetailPage::Browse(page) => {
-            return render_browse_detail_page(app, page, cx).into_any_element();
+            return render_browse_detail_page(app, page, viewport_w, cx).into_any_element();
         }
         DetailPage::Album(a) => (
             "Album",
