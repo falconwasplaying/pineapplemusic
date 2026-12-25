@@ -1265,9 +1265,7 @@ mod tests {
                     }]
                 }
             }
-        }"#,
-        )
-        .expect("valid test json");
+        });
 
         let page = parse_browse_page("FEmusic_home", &raw);
         assert_eq!(page.chips.len(), 1);
