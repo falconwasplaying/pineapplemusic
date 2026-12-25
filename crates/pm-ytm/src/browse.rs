@@ -1265,7 +1265,9 @@ mod tests {
                     }]
                 }
             }
-        });
+        }"#,
+        )
+        .expect("valid test json");
 
         let page = parse_browse_page("FEmusic_home", &raw);
         assert_eq!(page.chips.len(), 1);
@@ -1415,7 +1417,8 @@ mod tests {
 
     #[test]
     fn parses_speed_dial_grid_carousel_lockups_and_history_action() {
-        let raw = json!({
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{
             "contents": {
                 "singleColumnBrowseResultsRenderer": {
                     "tabs": [{
@@ -1554,7 +1557,9 @@ mod tests {
                     }]
                 }
             }
-        });
+        }"#,
+        )
+        .expect("valid test json");
 
         let page = parse_browse_page("FEmusic_home", &raw);
         assert_eq!(page.shelves.len(), 2);
